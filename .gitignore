@@ -113,3 +113,7 @@ target/
 articles/
 benchmarks/
 examples/scopes/rockstargames.yaml
+
+# Local workflow state (private, never committed)
+.agents/
+.metis/
