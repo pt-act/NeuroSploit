@@ -26,6 +26,10 @@ const { pipeline: streamPipeline } = require('node:stream/promises');
 const { EventEmitter } = require('node:events');
 const { StringDecoder } = require('node:string_decoder');
 
+// Versioned key-pool storage — the shared `keys.json` reader/writer (mirror of
+// the Rust `keypool` module). Every key read and mutation goes through it.
+const keypool = require('./keypool');
+
 // ---------------------------------------------------------------------------
 // PostgreSQL (optional — falls back to file storage when unavailable)
 // ---------------------------------------------------------------------------
@@ -213,7 +217,7 @@ const activeChats = new Map();
 function chatAsk(request, onEvent) {
   const p = new Promise((resolve) => {
     if (!BIN) return resolve({ error: 'neurosploit binary not found' });
-    const child = spawn(BIN, ['chat'], { cwd: ROOT, env: { ...process.env, ...envOverrides() } });
+    const child = spawn(BIN, ['chat'], { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides() }) });
     p._child = child;
     let buf = '';
     let stderr = '';
@@ -756,39 +760,93 @@ const PROVIDERS = [
     models: ['qwen2.5-coder-32b-instruct', 'dolphin-2.9-llama3-70b', 'deepseek-r1-distill-qwen-32b', 'llama-3.3-70b-instruct'] },
 ];
 
-const apiKeys = new Map(); // provider key -> secret
+const apiKeys = new Map(); // provider key -> secret (scalar view: first pool entry)
 // Keys in the file for providers this console does not list (the CLI knows
 // more of them). Kept verbatim so saving one key never drops another.
 const extraKeys = new Map();
 const baseUrls = new Map(); // provider key -> custom OpenAI-compatible base URL
-const KEYS_FILE = path.join(CONFIG_DIR, 'keys.json');
 const BASE_URLS_FILE = path.join(CONFIG_DIR, 'base_urls.json');
+
+// Re-derive the scalar views from the shared v2 reader (first entry per
+// provider — the shape older internals read). Pool-aware routes read the
+// pool live instead of these views.
+function refreshKeyViews() {
+  const state = keypool.readKeyPool(CONFIG_DIR);
+  apiKeys.clear();
+  extraKeys.clear();
+  for (const [name, entries] of Object.entries(state.file.providers)) {
+    const first = entries.find((e) => e && e.key);
+    if (!first) continue;
+    if (PROVIDERS.some((p) => p.key === name)) apiKeys.set(name, first.key);
+    else extraKeys.set(name, first.key);
+  }
+  return state;
+}
 
 async function loadKeys() {
   try {
-    const raw = await fsp.readFile(KEYS_FILE, 'utf8');
-    const obj = JSON.parse(raw);
-    for (const [k, v] of Object.entries(obj)) {
-      if (!v) continue;
-      if (PROVIDERS.some(p => p.key === k)) apiKeys.set(k, v);
-      else extraKeys.set(k, v);
-    }
-  } catch { /* first run or corrupted — start empty */ }
+    for (const w of refreshKeyViews().warnings) console.warn(`[keys] ${w}`);
+  } catch { /* first run or lock trouble — start empty */ }
   try {
     const obj = JSON.parse(await fsp.readFile(BASE_URLS_FILE, 'utf8'));
     for (const [k, v] of Object.entries(obj)) if (v) baseUrls.set(k, String(v));
   } catch { /* none saved */ }
 }
 
-async function persistKeys() {
+async function persistBaseUrls() {
   await ensureConfigDir();
-  const obj = {};
-  for (const [k, v] of extraKeys) obj[k] = v;
-  for (const [k, v] of apiKeys) obj[k] = v;
-  await fsp.writeFile(KEYS_FILE, JSON.stringify(obj, null, 2), { mode: 0o600 });
   const urls = {};
   for (const [k, v] of baseUrls) urls[k] = v;
   await fsp.writeFile(BASE_URLS_FILE, JSON.stringify(urls, null, 2), { mode: 0o600 });
+}
+
+// Does a provider have at least one saved pool entry? Falls back to the
+// in-memory scalar view when the pool cannot be read.
+function poolHasKey(provider) {
+  try {
+    return keypool.poolEntries(keypool.readKeyPool(CONFIG_DIR).file, provider).length > 0;
+  } catch {
+    return apiKeys.has(provider) && !!apiKeys.get(provider);
+  }
+}
+
+// The shared reader for route/status use: surfaces the reader's warnings
+// (quarantine, migration, recovery) to the server log. `null` when the pool
+// cannot be read at all.
+function readKeyState() {
+  try {
+    const state = keypool.readKeyPool(CONFIG_DIR);
+    for (const w of state.warnings) console.warn(`[keys] ${w}`);
+    return state;
+  } catch {
+    return null;
+  }
+}
+
+// BIN child-env provenance (SEC-025a): a provider with a saved key pool is
+// resolved through the pool inside the child, so its variable is deleted from
+// the child env after every merge — an inherited (or re-added) scalar must
+// never collapse a pool to one key. Covers built-in env keys, the
+// `GOOGLE_API_KEY` alias for gemini, and the custom derivation
+// `NEUROSPLOIT_CUSTOM_<UPPER_NAME>_API_KEY`. Empty pools and quarantined
+// state keep the inherited env (a quarantine warns). Only web spawns of the
+// harness BIN go through this — MCP and third-party CLI children keep their
+// existing env policy.
+function binChildEnv(env) {
+  const state = readKeyState();
+  if (!state) return env; // pool unreadable: keep the inherited env
+  const out = { ...env };
+  for (const [name, entries] of Object.entries(state.file.providers)) {
+    if (!entries.length) continue;
+    const p = PROVIDERS.find((x) => x.key === name);
+    if (p) {
+      delete out[p.envKey];
+      if (name === 'gemini') delete out.GOOGLE_API_KEY;
+    } else {
+      delete out[`NEUROSPLOIT_CUSTOM_${name.toUpperCase()}_API_KEY`];
+    }
+  }
+  return out;
 }
 
 // A cheap authenticated endpoint per provider, to confirm a key works. GET a
@@ -1940,7 +1998,7 @@ async function listTree(abs, rel, depth = 0) {
 function runCli(args, timeoutMs = 0) {
   return new Promise((resolve) => {
     if (!BIN) return resolve({ code: -1, buf: 'neurosploit binary not found — run `cargo build --release` in neurosploit-rs/' });
-    const child = spawn(BIN, args, { cwd: ROOT, env: { ...process.env, ...envOverrides() } });
+    const child = spawn(BIN, args, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides() }) });
     let stdout = '';
     let stderr = '';
     let timer = null;
@@ -2774,7 +2832,7 @@ async function startJob(body) {
   jobs.set(id, job);
 
   const cloudEnv = cloudProv ? await cloudEnvOverrides(cloudProv) : {};
-  const child = spawn(BIN, args, { cwd: ROOT, env: { ...process.env, ...envOverrides(), ...cloudEnv, ...autoOptOutEnv(body) } });
+  const child = spawn(BIN, args, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...cloudEnv, ...autoOptOutEnv(body) }) });
   job.child = child;
   let buf = '';
   const onData = (chunk) => {
@@ -2972,7 +3030,7 @@ async function startJobViaRepl(body) {
   const replMode = body.mode || 'run';
   const argv = [...auth, ...extraReplArgs(body.extraArgs, replMode, auth)];
   job.args = argv;
-  const child = spawn(BIN, argv, { cwd: ROOT, env: { ...process.env, ...envOverrides(), ...(body.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(body.extraArgs, replMode), ...autoOptOutEnv(body) } });
+  const child = spawn(BIN, argv, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...(body.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(body.extraArgs, replMode), ...autoOptOutEnv(body) }) });
   job.child = child;
   let buf = '';
   const onData = (chunk) => {
@@ -3031,7 +3089,7 @@ function relaunchJobViaRepl(job) {
   const resumeMode = launch.mode || 'run';
   const resumeArgv = [...auth, ...extraReplArgs(launch.extraArgs, resumeMode, auth)];
   job.args = resumeArgv;
-  const child = spawn(BIN, resumeArgv, { cwd: ROOT, env: { ...process.env, ...envOverrides(), ...(launch.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(launch.extraArgs, resumeMode), NEUROSPLOIT_AUTO_RESUME: '1', ...autoOptOutEnv(launch) } });
+  const child = spawn(BIN, resumeArgv, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...(launch.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(launch.extraArgs, resumeMode), NEUROSPLOIT_AUTO_RESUME: '1', ...autoOptOutEnv(launch) }) });
   job.child = child;
   let buf = '';
   const onData = (chunk) => {
@@ -3163,7 +3221,7 @@ function startRepl() {
     cwd: ROOT,
     // Without TERM the harness assumes a dumb terminal and drops colour; the
     // browser side is a full xterm, so say so.
-    env: { ...process.env, ...envOverrides(), TERM: 'xterm-256color' },
+    env: binChildEnv({ ...process.env, ...envOverrides(), TERM: 'xterm-256color' }),
   });
   const session = new ReplSession(id, child);
   replSessions.set(id, session);
@@ -3311,7 +3369,7 @@ function detectKeyViaCli({ key, provider, baseUrl, probeAll }) {
     if (provider) args.push('--provider', provider);
     if (baseUrl) args.push('--base-url', baseUrl);
     if (probeAll) args.push('--probe-all');
-    const child = spawn(BIN, args, { cwd: ROOT, env: { ...process.env } });
+    const child = spawn(BIN, args, { cwd: ROOT, env: binChildEnv({ ...process.env }) });
     let out = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('key detection timed out')); }, 45000);
     child.stdout.on('data', (c) => { if (out.length < 2_000_000) out += c; });
@@ -4117,7 +4175,7 @@ async function handleRequest(req, res, webAuth) {
       const launch = job.launch || {};
       if (!launch.subscription) {
         const provs = (launch.models || []).map((m2) => String(m2).split(':')[0]);
-        const missing = provs.filter((pr) => PROVIDERS.some((P) => P.key === pr) && !apiKeys.get(pr) && !process.env[(PROVIDERS.find((P) => P.key === pr) || {}).envKey]);
+        const missing = provs.filter((pr) => PROVIDERS.some((P) => P.key === pr) && !poolHasKey(pr) && !process.env[(PROVIDERS.find((P) => P.key === pr) || {}).envKey]);
         if (missing.length) {
           return sendJson(res, 409, { error: `set the API key for ${[...new Set(missing)].join(', ')} again (it is kept only in memory), then resume` });
         }
@@ -4597,7 +4655,7 @@ async function handleRequest(req, res, webAuth) {
       // the evidence sections); shelling out to it keeps one implementation
       // instead of a second, drifting one in JavaScript.
       const out = await new Promise((resolve) => {
-        const child = spawn(BIN, ['rebuild', dir], { cwd: ROOT, env: { ...process.env, ...envOverrides() } });
+        const child = spawn(BIN, ['rebuild', dir], { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides() }) });
         let buf = '';
         child.stdout.on('data', (c) => { buf += c.toString('utf8'); });
         child.stderr.on('data', (c) => { buf += c.toString('utf8'); });
@@ -5157,7 +5215,9 @@ async function handleRequest(req, res, webAuth) {
     if (p === '/api/custom-providers') {
       if (req.method === 'GET') {
         const raw = await readJsonSafe(path.join(ROOT, '.neurosploit', 'custom_providers.json'), {});
-        const keys = await readJsonSafe(path.join(ROOT, '.neurosploit', 'keys.json'), {});
+        // Every key read goes through the shared v2 reader (lock, validation,
+        // quarantine) — a raw scalar read misreports a pool-shaped file.
+        const keyState = readKeyState();
         const out = Object.entries(raw || {}).map(([name, v]) => {
           // The registry started as {name: base_url}; both forms are live.
           const prof = typeof v === 'string' ? { base_url: v } : (v || {});
@@ -5176,7 +5236,7 @@ async function handleRequest(req, res, webAuth) {
             price_output: prof.price_output || 0,
             price_cache_read: prof.price_cache_read || 0,
             price_cache_write: prof.price_cache_write || 0,
-            key_set: !!(keys && keys[name]),
+            key_set: !!(keyState && keypool.poolEntries(keyState.file, name).length > 0),
           };
         });
         return sendJson(res, 200, out);
@@ -5252,22 +5312,47 @@ async function handleRequest(req, res, webAuth) {
       return sendJson(res, 200, r);
     }
     if (req.method === 'GET' && p === '/api/keys') {
-      return sendJson(res, 200, PROVIDERS.map((pr) => ({ provider: pr.key, set: apiKeys.has(pr.key) && !!apiKeys.get(pr.key), ...(baseUrls.has(pr.key) ? { baseUrl: baseUrls.get(pr.key) } : {}) })));
+      const keyState = readKeyState();
+      const entriesOf = (name) => (keyState ? keypool.poolEntries(keyState.file, name) : []);
+      const rows = PROVIDERS.map((pr) => ({
+        provider: pr.key,
+        set: entriesOf(pr.key).length > 0,
+        ...(baseUrls.has(pr.key) ? { baseUrl: baseUrls.get(pr.key) } : {}),
+      }));
+      // Registered custom providers with a saved pool join the listing (the
+      // SEC-025c array contract refines this shape later).
+      const registry = await readJsonSafe(path.join(ROOT, '.neurosploit', 'custom_providers.json'), {});
+      for (const name of Object.keys(registry || {})) {
+        if (!entriesOf(name).length) continue;
+        rows.push({ provider: name, set: true, ...(baseUrls.has(name) ? { baseUrl: baseUrls.get(name) } : {}) });
+      }
+      return sendJson(res, 200, rows);
     }
     if (req.method === 'POST' && p === '/api/keys') {
       const body = await readBody(req);
       if (!body.provider || !PROVIDERS.some((pr) => pr.key === body.provider)) {
         return sendJson(res, 400, { error: 'unknown provider' });
       }
-      if (body.key) apiKeys.set(body.provider, body.key);
-      else apiKeys.delete(body.provider);
+      if (body.key) {
+        // Append to the provider's pool — the pool is never replaced.
+        try {
+          keypool.addEntry(CONFIG_DIR, body.provider, body.key, null);
+        } catch (e) {
+          if (e.code === 'EEXIST') return sendJson(res, 400, { error: 'this key is already saved for the provider' });
+          if (e.code === 'EINVAL') return sendJson(res, 400, { error: 'empty key' });
+          throw e;
+        }
+      } else {
+        keypool.clearProvider(CONFIG_DIR, body.provider);
+      }
       if (body.baseUrl !== undefined) {
         const url = String(body.baseUrl || '').trim().replace(/\/+$/, '');
         if (!url) baseUrls.delete(body.provider);
         else if (!/^https?:\/\//i.test(url)) return sendJson(res, 400, { error: 'baseUrl must start with http:// or https://' });
         else baseUrls.set(body.provider, url);
       }
-      await persistKeys();
+      await persistBaseUrls();
+      try { refreshKeyViews(); } catch { /* stale views until the next load */ }
       let verify = { ok: null, message: 'saved' };
       if (body.key && body.verify !== false) verify = await verifyKey(body.provider, body.key);
       return sendJson(res, 200, { ok: true, verify });
@@ -5300,8 +5385,8 @@ async function handleRequest(req, res, webAuth) {
     }
     m = p.match(/^\/api\/keys\/([^/]+)$/);
     if (req.method === 'DELETE' && m) {
-      apiKeys.delete(decodeURIComponent(m[1]));
-      await persistKeys();
+      keypool.clearProvider(CONFIG_DIR, decodeURIComponent(m[1]));
+      try { refreshKeyViews(); } catch { /* stale views until the next load */ }
       return sendJson(res, 200, { ok: true });
     }
 
@@ -5759,4 +5844,4 @@ function startServer({ port = PORT, host = process.env.NEUROSPLOIT_WEB_HOST } = 
 
 if (require.main === module) startServer();
 
-module.exports = { startServer, atomicWriteSync, readJson };
+module.exports = { startServer, atomicWriteSync, readJson, binChildEnv, poolHasKey, keypool };

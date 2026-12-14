@@ -1,14 +1,17 @@
 //! Persistent LLM API keys, shared by the CLI and the web console.
 //!
-//! The web console already persists keys to `<base>/.neurosploit/keys.json` as
-//! `{ "<provider>": "<secret>" }`. The CLI only read environment variables, so a
-//! key entered once was gone next session. This module reads and writes the same
-//! file, so a key added in either place works in both.
+//! This is the legacy-facing facade over the versioned key pool in
+//! [`crate::keypool`]: `<base>/.neurosploit/keys.json` holds
+//! `{"version":2,"providers":{"<provider>":[{"id","key"}]}}`. `load` keeps the
+//! scalar view older callers read (first entry per provider); pool-aware
+//! consumers use [`pool_entries`]. A key entered in either the CLI or the web
+//! console works in both.
 //!
 //! A custom OpenAI-compatible endpoint also needs its base URL remembered; that
 //! lives beside the keys in `base_urls.json` (provider → URL) so the keys file
-//! keeps the exact shape the web console already parses.
+//! keeps the exact shape the shared reader parses.
 
+use crate::keypool::{self, KeyEntry};
 use crate::models::provider_for;
 use std::collections::BTreeMap;
 use std::io;
@@ -46,15 +49,44 @@ pub fn base_urls_path(base: &Path) -> PathBuf {
     dir(base).join("base_urls.json")
 }
 
+/// Scalar view of the pools: first entry per provider — the shape older
+/// callers read. Pool-aware callers use [`pool_entries`].
 pub fn load(base: &Path) -> BTreeMap<String, String> {
-    read_map(&keys_path(base))
+    let state = match keypool::read(&dir(base)) {
+        Ok(s) => s,
+        Err(_) => return BTreeMap::new(),
+    };
+    state
+        .file
+        .providers
+        .iter()
+        .filter_map(|(p, entries)| entries.first().map(|e| (p.clone(), e.key.clone())))
+        .collect()
 }
 
-/// Save (or replace) one provider's key.
+/// Every saved entry of a provider's pool, in file order.
+pub fn pool_entries(base: &Path, provider: &str) -> Vec<KeyEntry> {
+    match keypool::read(&dir(base)) {
+        Ok(s) => keypool::pool_entries(&s.file, provider).to_vec(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Append one key to a provider's pool (never replaces the pool). A duplicate
+/// secret in the same provider is rejected with `AlreadyExists`.
 pub fn save_key(base: &Path, provider: &str, key: &str) -> io::Result<()> {
-    let mut m = load(base);
-    m.insert(provider.to_string(), key.trim().to_string());
-    write_map(&keys_path(base), &m)
+    keypool::add_entry(&dir(base), provider, key, None).map(|_| ())
+}
+
+/// Tombstone one pool entry by id.
+pub fn remove_entry(base: &Path, provider: &str, id: &str) -> io::Result<bool> {
+    keypool::remove_entry(&dir(base), provider, id)
+}
+
+/// Clear a provider's pool: every entry tombstoned and secret-bearing
+/// sidecars scrubbed before the lock is released.
+pub fn clear_provider(base: &Path, provider: &str) -> io::Result<usize> {
+    keypool::clear_provider(&dir(base), provider)
 }
 
 /// Remember a custom endpoint for a provider (used for `litellm`).
@@ -66,14 +98,24 @@ pub fn save_base_url(base: &Path, provider: &str, url: &str) -> io::Result<()> {
 
 /// Export saved keys (and custom base URLs) into the process environment. A
 /// variable that is already set wins, so `export ANTHROPIC_API_KEY=…` still
-/// overrides the file. Returns how many variables were set.
+/// overrides the file. Only single-entry pools are exported — one member of a
+/// multi-entry pool never masquerades as an operator env override; those are
+/// resolved through the pool. Returns how many variables were set.
 pub fn apply_to_env(base: &Path) -> usize {
     let mut n = 0;
-    for (prov, key) in load(base) {
+    let state = match keypool::read(&dir(base)) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    for (prov, entries) in &state.file.providers {
+        if entries.len() != 1 {
+            continue;
+        }
+        let key = &entries[0].key;
         if key.is_empty() {
             continue;
         }
-        if let Some(p) = provider_for(&prov) {
+        if let Some(p) = provider_for(prov) {
             if std::env::var(p.env_key).map(|v| v.is_empty()).unwrap_or(true) {
                 std::env::set_var(p.env_key, key);
                 n += 1;
@@ -95,14 +137,10 @@ pub fn apply_to_env(base: &Path) -> usize {
     n
 }
 
-/// First and last characters only — enough to recognise a key, not to use it.
-pub fn mask(key: &str) -> String {
-    let k = key.trim();
-    let n = k.chars().count();
-    if n <= 8 {
-        return "*".repeat(n);
-    }
-    format!("{}…{}", k.chars().take(4).collect::<String>(), k.chars().skip(n - 3).collect::<String>())
+/// Display-only preview (<12 chars all stars, else the bare last 4) — enough
+/// to recognise a key, not to use it.
+pub fn preview(key: &str) -> String {
+    keypool::preview(key)
 }
 
 #[cfg(test)]
@@ -122,8 +160,13 @@ mod tests {
         save_key(&d, "groq", "gsk_x").unwrap();
         let raw = std::fs::read_to_string(keys_path(&d)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["openai"], "sk-abc");
-        assert_eq!(v["groq"], "gsk_x");
+        assert_eq!(v["version"], 2);
+        assert_eq!(v["providers"]["openai"][0]["key"], "sk-abc");
+        assert_eq!(v["providers"]["groq"][0]["key"], "gsk_x");
+        // the scalar view older callers read stays available
+        let m = load(&d);
+        assert_eq!(m["openai"], "sk-abc");
+        assert_eq!(m["groq"], "gsk_x");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -153,8 +196,24 @@ mod tests {
     }
 
     #[test]
-    fn masking_never_reveals_the_middle() {
-        assert_eq!(mask("sk-ant-api03-SECRETSECRET-xyz"), "sk-a…xyz");
-        assert_eq!(mask("short"), "*****");
+    fn a_multi_entry_pool_is_never_exported_as_an_env_override() {
+        let d = tmp("multi");
+        save_key(&d, "groq", "gsk-from-file-one").unwrap();
+        save_key(&d, "groq", "gsk-from-file-two").unwrap();
+        std::env::remove_var("GROQ_API_KEY");
+        apply_to_env(&d);
+        assert!(
+            std::env::var("GROQ_API_KEY").is_err(),
+            "no pool member is exported; the pool resolves through resolve_key"
+        );
+        let entries = pool_entries(&d, "groq");
+        assert_eq!(entries.len(), 2, "both keys stay reachable through the pool");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn previews_never_reveal_the_middle() {
+        assert_eq!(preview("sk-ant-api03-SECRETSECRET-xyz"), "-xyz");
+        assert_eq!(preview("short"), "*****");
     }
 }

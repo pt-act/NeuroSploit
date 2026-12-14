@@ -36,8 +36,13 @@ pub enum KeyCmd {
     },
     /// Show the saved keys (masked) and where they are stored.
     List,
-    /// Remove a saved key.
-    Remove { provider: String },
+    /// Remove a saved key (the provider's whole pool), or one pool entry with --id.
+    Remove {
+        provider: String,
+        /// Remove just this pool entry id (from `key list`), keeping the rest.
+        #[arg(long)]
+        id: Option<String>,
+    },
     /// Detect only: read a key from stdin, print JSON, save nothing. Used by the web console.
     Detect {
         #[arg(long)]
@@ -162,7 +167,7 @@ pub async fn handle(base: &Path, cmd: KeyCmd) -> anyhow::Result<()> {
             if d.provider == "litellm" {
                 keystore::save_base_url(base, "litellm", &d.base_url)?;
             }
-            eprintln!("  saved to {} ({})", keystore::keys_path(base).display(), keystore::mask(&key));
+            eprintln!("  saved to {} ({})", keystore::keys_path(base).display(), keystore::preview(&key));
             match chosen {
                 Some(m) => {
                     println!("{}:{m}", d.provider);
@@ -178,20 +183,23 @@ pub async fn handle(base: &Path, cmd: KeyCmd) -> anyhow::Result<()> {
                 println!("  (none saved — neurosploit key add <key>)");
             }
             let custom = harness::custom_providers::list(base);
-            for (prov, k) in keys {
+            for (prov, _) in keys {
                 let url = custom.get(&prov).map(|u| format!("  ({u})")).unwrap_or_default();
-                println!("    {prov:<12} {}{url}", keystore::mask(&k));
+                let entries = keystore::pool_entries(base, &prov);
+                let plural = if entries.len() == 1 { "entry" } else { "entries" };
+                println!("    {prov:<12} {} {plural}{url}", entries.len());
+                for e in entries {
+                    println!("      {}  {}", e.id, keystore::preview(&e.key));
+                }
             }
         }
-        KeyCmd::Remove { provider } => {
-            let mut keys = keystore::load(base);
-            let had_key = keys.remove(&provider).is_some();
-            if had_key {
-                let body = serde_json::to_string_pretty(&keys)?;
-                std::fs::write(keystore::keys_path(base), body)?;
-            }
+        KeyCmd::Remove { provider, id } => {
+            let removed = match &id {
+                Some(entry_id) => keystore::remove_entry(base, &provider, entry_id)?,
+                None => keystore::clear_provider(base, &provider)? > 0,
+            };
             let had_custom = harness::custom_providers::remove(base, &provider).unwrap_or(false);
-            if had_key || had_custom {
+            if removed || had_custom {
                 println!("  removed {provider}");
             } else {
                 println!("  no saved key for {provider}");

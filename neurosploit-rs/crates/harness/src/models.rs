@@ -141,15 +141,33 @@ pub fn provider_for(key: &str) -> Option<Provider> {
         .or_else(|| crate::custom_providers::cached_provider_for(key))
 }
 
-/// Resolve a provider's API key from the environment, honoring common aliases.
-/// For Gemini we also accept `GOOGLE_API_KEY` (Google's standard env var name)
-/// when `GEMINI_API_KEY` is unset.
-fn resolve_key(p: &Provider) -> String {
+/// Keys usable for a provider right now. A set environment variable wins — it
+/// forms a single-entry ephemeral pool, the direct-CLI resolution rule —
+/// otherwise the saved pool's entries in file order. For Gemini we also accept
+/// `GOOGLE_API_KEY` (Google's standard env var name) when `GEMINI_API_KEY` is
+/// unset.
+pub fn available_keys(p: &Provider) -> Vec<String> {
     let mut k = std::env::var(p.env_key).unwrap_or_default();
     if k.is_empty() && p.key == "gemini" {
         k = std::env::var("GOOGLE_API_KEY").unwrap_or_default();
     }
-    k
+    if !k.is_empty() {
+        return vec![k];
+    }
+    let base = crate::custom_providers::install_base();
+    crate::keystore::pool_entries(&base, &p.key)
+        .into_iter()
+        .map(|e| e.key)
+        .collect()
+}
+
+/// Pool availability for auto-discovery: env or saved pool (custom included).
+pub fn key_available(p: &Provider) -> bool {
+    !available_keys(p).is_empty()
+}
+
+fn resolve_key(p: &Provider) -> String {
+    available_keys(p).into_iter().next().unwrap_or_default()
 }
 
 /// A `provider:model` selection.

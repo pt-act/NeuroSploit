@@ -249,7 +249,7 @@ impl FailoverChain {
         // added through the console was invisible here for the same reason.
         let installed = crate::models::installed_cli_backends();
         for pr in crate::models::providers() {
-            let usable = std::env::var(pr.env_key).map(|v| !v.trim().is_empty()).unwrap_or(false)
+            let usable = crate::models::key_available(&pr)
                 || (pr.kind == "cli"
                     && crate::models::cli_binary_for(pr.key)
                         .map(|b| installed.contains(&b))

@@ -496,7 +496,19 @@ impl ModelPool {
             return Some(ModelRef { provider: pr.key.to_string(), model: (*model).to_string(), force_backend: None });
         }
         for pr in crate::models::providers() {
-            if std::env::var(pr.env_key).ok().filter(|v| !v.trim().is_empty()).is_none() {
+            if !crate::models::key_available(&pr) {
+                continue;
+            }
+            let Some(model) = pr.models.first() else { continue };
+            if known(pr.key, model, &tried) {
+                continue;
+            }
+            tried.push(format!("{}:{}", pr.key, model));
+            return Some(ModelRef { provider: pr.key.to_string(), model: (*model).to_string(), force_backend: None });
+        }
+        for name in crate::custom_providers::list_profiles(&crate::custom_providers::install_base()).keys() {
+            let Some(pr) = crate::models::provider_for(name) else { continue };
+            if !crate::models::key_available(&pr) {
                 continue;
             }
             let Some(model) = pr.models.first() else { continue };
@@ -578,15 +590,24 @@ impl ModelPool {
     }
 
     /// Backends usable right now, one model per provider: an installed
-    /// subscription CLI, or a provider whose API key is in the environment.
+    /// subscription CLI, or a provider with a usable key (env or saved pool).
     pub fn reachable_backends(&self) -> Vec<ModelRef> {
         let installed = crate::models::installed_cli_backends();
         let mut out = Vec::new();
         for pr in crate::models::providers() {
             let usable = (pr.kind == "cli"
                 && crate::models::cli_binary_for(pr.key).map(|b| installed.contains(&b)).unwrap_or(false))
-                || std::env::var(pr.env_key).ok().filter(|v| !v.trim().is_empty()).is_some();
+                || crate::models::key_available(&pr);
             if !usable {
+                continue;
+            }
+            if let Some(model) = pr.models.first() {
+                out.push(ModelRef { provider: pr.key.to_string(), model: (*model).to_string(), force_backend: None });
+            }
+        }
+        for name in crate::custom_providers::list_profiles(&crate::custom_providers::install_base()).keys() {
+            let Some(pr) = crate::models::provider_for(name) else { continue };
+            if !crate::models::key_available(&pr) {
                 continue;
             }
             if let Some(model) = pr.models.first() {
