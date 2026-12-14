@@ -13,6 +13,9 @@ const { randomBytes, randomUUID, scryptSync } = require('node:crypto');
 const { test } = require('node:test');
 
 const web = path.resolve(__dirname, '..');
+// Captured before any test stubs globalThis.fetch (probe stubs below pass
+// loopback traffic through to the real server fetch).
+const realFetch = globalThis.fetch;
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(__dirname, '.keypool-env-'));
@@ -31,10 +34,17 @@ function fixture(t) {
     password: `${salt.toString('hex')}:${scryptSync(admin.password, salt, 64).toString('hex')}`,
   }]), { mode: 0o600 });
 
-  // The fake BIN answers `key detect` by printing its own env as the one JSON
-  // line the route parses — so the test can read exactly what the child saw.
+  // The fake BIN answers `key detect` by writing its own env to $DUMP_FILE (so
+  // a test can read exactly what the child saw) and printing a valid, empty
+  // DetectOutcome as the one JSON line the route parses. The detect response no
+  // longer carries the env — SEC-025c sanitizes it to the DetectOutcome shape —
+  // so the child env is read back from the dump file, not the HTTP body.
   const fakeBin = path.join(root, 'fake-neurosploit');
-  fs.writeFileSync(fakeBin, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify(process.env));\n`, { mode: 0o755 });
+  fs.writeFileSync(fakeBin, `#!${process.execPath}\n` +
+    `const fs = require('fs');\n` +
+    `if (process.env.DUMP_FILE) fs.writeFileSync(process.env.DUMP_FILE, JSON.stringify(process.env));\n` +
+    `process.stdout.write(JSON.stringify({ detected: [], note: '', contacted: [], candidates: [], rejected: [] }));\n`,
+  { mode: 0o755 });
 
   const env = {
     NS_JWT_SECRET: randomBytes(32).toString('base64url'),
@@ -102,6 +112,13 @@ function fixture(t) {
 
 test('key_set on /api/custom-providers and /api/keys tracks 0/1/many entries, then quarantines', async (t) => {
   const app = fixture(t);
+  // The legacy POST always embeds a read-only probe now; stub provider probes so
+  // they resolve instantly (loopback fixture traffic keeps the real fetch).
+  t.mock.method(globalThis, 'fetch', (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    return Promise.resolve({ status: 200, ok: true, json: async () => ({ data: [] }) });
+  });
   const registry = path.join(app.configDir, 'custom_providers.json');
   fs.writeFileSync(registry, JSON.stringify({
     acme: { base_url: 'https://acme.test/v1' },
@@ -137,7 +154,7 @@ test('key_set on /api/custom-providers and /api/keys tracks 0/1/many entries, th
   const post = (body) => app.request('/api/keys', { method: 'POST', body: { verify: false, ...body }, headers: auth.headers });
   assert.equal((await post({ provider: 'openai', key: 'sk-second-key-12345' })).status, 200);
   const dup = await post({ provider: 'openai', key: 'sk-second-key-12345' });
-  assert.equal(dup.status, 400);
+  assert.equal(dup.status, 409, 'a duplicate secret is rejected with 409 and changes nothing');
   assert.equal((await app.request('/api/keys/openai', { method: 'DELETE', headers: auth.headers })).status, 200);
   rowOf = Object.fromEntries((await rows()).map((r) => [r.provider, r]));
   assert.equal(rowOf.openai.set, false, 'DELETE clears the whole pool');
@@ -166,12 +183,14 @@ test('BIN spawns suppress pool-backed scalars and keep env-only providers', asyn
     GROQ_API_KEY: 'stale-groq-scalar', GEMINI_API_KEY: 'stale-gemini-scalar',
     GOOGLE_API_KEY: 'stale-google-alias', NEUROSPLOIT_CUSTOM_ACME_API_KEY: 'stale-custom-scalar',
     XAI_API_KEY: 'env-only-xai-key',
+    DUMP_FILE: path.join(app.root, 'bin-env.json'),
   });
   await app.start();
   const auth = await app.login();
-  const dump = await (await app.request('/api/keys/detect', {
+  await (await app.request('/api/keys/detect', {
     method: 'POST', body: { key: 'sk-probe-12345' }, headers: auth.headers,
   })).json();
+  const dump = JSON.parse(fs.readFileSync(path.join(app.root, 'bin-env.json'), 'utf8'));
   assert.equal('GROQ_API_KEY' in dump, false, 'built-in scalar suppressed by the pool');
   assert.equal('GEMINI_API_KEY' in dump, false);
   assert.equal('GOOGLE_API_KEY' in dump, false, 'the gemini alias is suppressed with the pool');
@@ -186,12 +205,15 @@ test('BIN spawns suppress pool-backed scalars and keep env-only providers', asyn
 
 test('empty pools and a quarantine retain the inherited env', async (t) => {
   const app = fixture(t);
-  app.setEnv({ GROQ_API_KEY: 'inherited-groq' });
+  app.setEnv({ GROQ_API_KEY: 'inherited-groq', DUMP_FILE: path.join(app.root, 'bin-env.json') });
   await app.start();
   const auth = await app.login();
-  const detect = () => app.request('/api/keys/detect', {
-    method: 'POST', body: { key: 'sk-probe-12345' }, headers: auth.headers,
-  }).then((r) => r.json());
+  const detect = async () => {
+    await app.request('/api/keys/detect', {
+      method: 'POST', body: { key: 'sk-probe-12345' }, headers: auth.headers,
+    }).then((r) => r.json());
+    return JSON.parse(fs.readFileSync(path.join(app.root, 'bin-env.json'), 'utf8'));
+  };
   let dump = await detect();
   assert.equal(dump.GROQ_API_KEY, 'inherited-groq', 'no pool at all keeps the env');
   fs.writeFileSync(path.join(app.configDir, 'keys.json'), 'not json{{{');

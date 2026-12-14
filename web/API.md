@@ -47,7 +47,8 @@ Every `/api` request passes the same checks before the router runs:
   `Origin` (curl, CLI, `Bearer` clients) are allowed.
 - **Rate limits** — token bucket per session (or peer when unauthenticated), per minute:
   launches (`POST /api/exploit`, `POST /api/repl`) 6; stdin (`…/input`) 120 (body ≤ 64 KB, else
-  `413`); key verify/detect, leads and re-tests 10; everything else 300. Login is throttled
+  `413`); every non-GET `/api/keys` route (pool mutations and probes), leads and re-tests 10;
+  everything else 300. Login is throttled
   separately at 10/min per socket peer. Over the limit returns `429` with `Retry-After`.
 - **JSON body policy** — `POST`/`PUT`/`DELETE` requests that carry a body must send
   `Content-Type: application/json`, otherwise `415`. Bodyless requests are fine. Uploads
@@ -73,6 +74,11 @@ stdin input is `W`; bulk delete (`DELETE /api/runs`) is `D` and additionally req
 the stored values — that requires tier `D` (admin), otherwise `403`. A `PUT` that sends the
 sentinel object back keeps the stored value (round-trip safe); a sentinel with no stored value is
 dropped.
+
+API keys follow the same rule one route over: `GET /api/keys` lists masked previews and health
+only, and `GET /api/keys?reveal=1` (tier `D`, `403` otherwise) is the **only** surface that ever
+returns a stored key. Probe and detect responses carry sanitized outcomes — never anything an
+upstream provider sent back.
 
 ### Idempotent launches
 
@@ -137,23 +143,105 @@ or API key only (`kind: "api"`).
 
 ### `GET /api/keys`
 
-Which providers currently have an API key set **in this server process's memory** (booleans only
-— never the value):
+One row per provider — every built-in plus each *registered* custom provider that has saved pool
+entries — with a masked `entries` list. Previews and health only; the key value never leaves the
+store here:
 
 ```json
-[ { "provider": "anthropic", "set": true }, { "provider": "openai", "set": false } ]
+[ {
+  "provider": "anthropic", "set": true,
+  "entries": [ { "id": "9f31c2ab34d5e6f708192a3b4c5d6e7f", "preview": "st4", "label": "prod",
+                 "health": { "state": "healthy", "cooldownUntil": null, "nextAvailable": null, "failures": 0 } } ],
+  "baseUrl": "https://api.anthropic.com"
+} ]
 ```
 
-### `POST /api/keys`
+`health.state` is `healthy`, `cooling` (with `cooldownUntil`/`nextAvailable` — the same RFC3339
+instant under two names) or `auth_failed`; `failures` counts consecutive recorded failures.
+`preview` is the bare last 4 characters for keys of 12+ chars, all stars otherwise. `set` means
+the pool holds at least one entry. Existing SPA code keeps working against `provider`/`set` via
+`.find`/`.filter`; `entries` is additive.
 
-Body `{ "provider": "anthropic", "key": "sk-..." }`. Stores the key in an in-memory `Map` —
-**never written to disk**, lost on server restart. Every subsequent `/api/exploit` and `/api/repl`
-child process is spawned with `<provider>.envKey` set from this store (merged over `process.env`).
-Omitting `key` (or passing an empty string) clears it. 400 on an unknown provider.
+### `POST /api/keys/:provider/entries`
 
-### `DELETE /api/keys/:provider`
+Tier `D`. Body `{ "key": "sk-…", "label": "optional" }` appends one entry to the provider's pool —
+the pool is never replaced — and answers `201` with the new masked entry, starting healthy.
+`409` when the same secret is already saved for the provider (nothing changes); `400` on invalid
+input (key: string, trimmed 1–4096, no CR/LF/control characters; label: trimmed ≤64, no
+CR/LF/control); `404` on an unknown provider. Provider names are sanitized exactly like the CLI's
+`custom_providers::sanitize_name` (trim, lowercase, keep `[a-z0-9_-]`, cap 40) — so leading
+`_`/`-` names stay manageable.
 
-Clears one provider's key.
+### `DELETE /api/keys/:provider/entries/:id`
+
+Tier `D`. Tombstones one entry and scrubs secret-bearing sidecars under the pool lock (a backup
+can never resurrect the deleted secret). `{ "ok": true }`; `404` on an unknown provider or entry
+id (ids match `^[A-Za-z0-9_-]{8,64}$`; a malformed id is `400`).
+
+### `POST /api/keys/:provider/entries/:id/verify`
+
+Tier `D`, **read-only** — probing never mutates the entry's health. Body `{}` →
+`{ "valid": bool, "reachable": bool }`. `200` for every probe outcome; `400` only for invalid
+input. Upstream `200` with parseable JSON proves the key (`valid:true, reachable:true`);
+`401`/`403` reached the provider but prove nothing (`valid:false, reachable:true`); `429` answers
+the same shape (rate-limited, key not proven valid); `5xx`, timeout, network error or malformed
+JSON answer `valid:false, reachable:false`; a provider that cannot be probed answers
+`{ "valid": false, "reachable": false, "error": "not probeable" }`. Nothing the upstream sent is
+ever returned.
+
+### `POST /api/keys/:provider/entries/:id/cooldown`
+
+Tier `D`. Body `{ "minutes": 15 }` — integer 1–1440, default 15 — puts the entry into operator
+cooling until `now + minutes`, and answers the fresh masked entry. The operator update is forced:
+it wins over any in-flight stale health CAS.
+
+### `POST /api/keys/:provider/entries/:id/healthy`
+
+Tier `D`, body `{}`. Operator mark-healthy (failures reset to 0), answering the fresh masked
+entry. Also forced against stale CAS.
+
+### `POST /api/keys/detect`
+
+Tier `D`. Body `{ "key": "sk-…", "provider": "optional", "baseUrl": "optional", "probeAll": false }`
+runs the CLI's key detection and returns a sanitized `DetectOutcome` — only the documented shape
+leaves the server (no raw upstream body or error):
+
+```json
+{ "detected": [ { "provider": "openai", "label": "OpenAI", "base_url": "https://api.openai.com/v1",
+                  "models": ["gpt-5.2"], "recommended": "gpt-5.2" } ],
+  "note": "", "contacted": ["openai"], "candidates": ["openai"], "rejected": [] }
+```
+
+`400` on invalid input; `502` when the CLI probe itself fails.
+
+### `POST /api/keys` (legacy)
+
+Tier `D`. Body `{ "provider": "anthropic", "key": "sk-…" }`. A non-empty key **appends** one pool
+entry (never replaces) and answers:
+
+```json
+{ "ok": true, "verify": { "valid": true, "reachable": true, "ok": true, "message": "key verified" } }
+```
+
+`verify.ok = valid`; `message` is one of `"key verified"`, `"key rejected by provider"`,
+`"provider rate-limited the check; key not proven valid"`, `"provider unreachable"`,
+`"provider cannot be probed"` — the probe mapping above, sanitized and read-only. A duplicate
+secret answers `409` and changes nothing. An empty/absent key clears the provider — every entry
+tombstoned — and answers `{ "ok": true, "verify": null }`. `404` on an unknown provider.
+
+### `DELETE /api/keys/:provider` (legacy)
+
+Tier `D`. Clears the provider's whole pool (every entry tombstoned, sidecars scrubbed) →
+`{ "ok": true }`; `404` on an unknown provider.
+
+### `POST /api/keys/verify` (legacy)
+
+Tier `D`. Body `{ "provider", "key" }` — verifies the given key (no stored-key fallback) and
+answers the probe mapping `{ "valid": bool, "reachable": bool }` as above. Read-only.
+
+Saved keys are persisted to `.neurosploit/keys.json` (a versioned per-provider pool) with
+per-entry health in `.neurosploit/keypool-health.json`; spawned children resolve keys through the
+pool, and an exported environment variable still wins for its provider.
 
 ---
 
