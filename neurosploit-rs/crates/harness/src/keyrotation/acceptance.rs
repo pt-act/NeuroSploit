@@ -1,7 +1,7 @@
 //! SEC-025b acceptance tests: the spec's five acceptance criteria driven end
 //! to end through `ModelPool::complete_routed` — mock HTTP providers
 //! (LITELLM_BASE_URL) and a mock `claude` CLI (zai credential threading), in an
-//! isolated NEUROSPLOIT_BASE scratch tree under /home/boxd/sec025b-scratch.
+//! isolated NEUROSPLOIT_BASE scratch tree under the system temp dir.
 //!
 //! Everything that mutates process env (NEUROSPLOIT_BASE, PATH, base URLs) is
 //! serialized by `ENV_LOCK` and restored on drop, so the suite is safe to run
@@ -41,8 +41,8 @@ impl Scratch {
         let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(format!(
-            "/home/boxd/sec025b-scratch/{tag}-{}-{n}",
+        let root = std::env::temp_dir().join(format!(
+            "neurosploit-keyrotation-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
