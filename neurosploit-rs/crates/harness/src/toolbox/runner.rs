@@ -107,9 +107,34 @@ fn installer_command(kind: &str, pkg: &str) -> Option<String> {
         "npm" => Some(format!("npm install -g {pkg}")),
         "gem" => Some(format!("gem install --no-document {pkg}")),
         "docker" => Some(format!("docker pull {pkg}")),
+        // A single-file PoC published on GitHub has no package index to
+        // install from: `pipx` wants a `pyproject.toml` these repositories do
+        // not carry, and `apt` has never heard of a CVE that is three days
+        // old. Clone it and drop an executable shim on PATH, so the rest of
+        // the toolbox — which only ever asks `which <binary>` — treats it
+        // like any other tool.
+        //
+        // `pkg` is `<clone-url> <entrypoint> <shim-name>`. A malformed recipe
+        // yields `None` and the caller moves to the next installer, which is
+        // the same thing an unknown kind does.
+        "git" => {
+            let mut parts = pkg.split_whitespace();
+            let (url, entry, bin) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(format!(
+                "mkdir -p {GIT_TOOLS_DIR} && rm -rf {GIT_TOOLS_DIR}/{bin} && \
+                 git clone --depth 1 {url} {GIT_TOOLS_DIR}/{bin} && \
+                 printf '#!/bin/sh\\nexec python3 {GIT_TOOLS_DIR}/{bin}/{entry} \"$@\"\\n' \
+                   > /usr/local/bin/{bin} && \
+                 chmod +x /usr/local/bin/{bin}"
+            ))
+        }
         _ => None,
     }
 }
+
+/// Where `git`-installed tools are cloned. One directory per shim name, so a
+/// reinstall replaces exactly that tool and nothing else.
+const GIT_TOOLS_DIR: &str = "/opt/ns-tools";
 
 /// The toolchain a package installer needs in order to run at all, and the
 /// Debian packages that provide it.
@@ -129,6 +154,8 @@ fn toolchain_for(kind: &str) -> Option<(&'static str, &'static str)> {
         "cargo" => Some(("cargo", "cargo")),
         "npm" => Some(("npm", "npm")),
         "gem" => Some(("gem", "ruby")),
+        // The clone needs `git`; the shim it writes runs `python3`.
+        "git" => Some(("git", "git python3")),
         _ => None,
     }
 }
@@ -574,10 +601,35 @@ pub fn preview_command(tool_id: &str, args: Option<&str>, target: &str) -> Resul
     build_command(spec, args, target)
 }
 
+/// Drop the binary name when the model already wrote it.
+///
+/// The protocol asks for flags, and the model sends the whole command —
+/// `{"tool":"crt_sh","args":"curl -s -i https://…"}`. Prepending the binary
+/// then produced `curl curl -s -i https://…`, where the first `curl` is a
+/// hostname: run ns-1796789239 logged seven "Could not resolve host: curl".
+/// curl carried on with the real URL and exited 0, so nothing failed loudly —
+/// the command in the audit log was simply not the command that was meant.
+fn strip_leading_binary<'a>(args: &'a str, spec: &ToolSpec) -> &'a str {
+    let rest = args.trim_start();
+    let first = rest.split_whitespace().next().unwrap_or("");
+    // Either the binary (`curl`) or the catalog id the model was calling
+    // (`crt_sh`), which is what it writes when the two differ.
+    let dup = !first.is_empty()
+        && (first == spec.binary
+            || first == spec.id
+            || std::path::Path::new(first).file_name().and_then(|f| f.to_str()) == Some(spec.binary.as_str()));
+    if dup {
+        rest[first.len()..].trim_start()
+    } else {
+        rest
+    }
+}
+
 fn build_command(spec: &ToolSpec, args: Option<&str>, target: &str) -> Result<String, String> {
     match args.map(|a| a.trim()).filter(|a| !a.is_empty()) {
         Some(a) => {
             let a = substitute(a, target)?;
+            let a = strip_leading_binary(&a, spec);
             let mut cmd = format!("{} {}", spec.binary, a);
             // Convenience: a bare flag list (e.g. "-Pn -p 443") plus --target
             // appends the target. A full command (contains "://" or the target)
@@ -685,6 +737,77 @@ pub async fn run(
     Ok(run)
 }
 
+/// Run a command the model wrote itself, inside the engagement sandbox.
+///
+/// The catalog answers "which of these 240 tools do you want"; this answers
+/// "what do you want to type". An operator driving a shell writes
+/// `ffuf -w list -u .../FUZZ | grep -v 302`, and when a binary is missing they
+/// install it and carry on. A worker that can only name a catalog ID cannot do
+/// either: one run spent 211 of its 292 rounds on `tool '...' is not installed`
+/// and fell back to `curl` every time, which is how a run ends with nine
+/// TLS/DNS findings and no exploitation.
+///
+/// What still applies, because it is what makes this a scoped engagement and
+/// not a free shell:
+///
+///   * the hard scope, over every URL in the command, exactly as it is applied
+///     to a catalog tool's arguments -- a host read off a page is not an
+///     authorization,
+///   * the operator's constraints, checked against the command text,
+///   * the sandbox: without a container there is nowhere disposable to run
+///     this, and the operator's own machine is not that place.
+///
+/// What deliberately does NOT apply is [`args_shell_allowed`]. Pipes, loops and
+/// redirection are the point here; restricting them is what the catalog path is
+/// for.
+pub async fn run_command(command: &str, cfg: &ToolRunConfig) -> Result<ToolRun, String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("empty command".into());
+    }
+    scope_allows_args(cfg.scope.as_ref(), command)?;
+    if let Some(c) = cfg.constraints.check_command(command) {
+        return Err(format!("operator constraint blocked this command: {}", c.text));
+    }
+    let sb = sandbox_for(cfg)?.ok_or_else(|| {
+        "a shell command needs the sandbox; this run has none, so use a TOOL CATALOG id instead"
+            .to_string()
+    })?;
+    sb.ensure().await?;
+
+    let started = Instant::now();
+    let timeout = cfg.timeout_secs.unwrap_or(DEFAULT_TIMEOUT).max(1);
+    let (code, stdout, stderr, timed_out) = run_shell(command, timeout, Some(&sb)).await?;
+    let run = ToolRun {
+        tool: "sh".into(),
+        name: "shell".into(),
+        category: "shell".into(),
+        command: command.to_string(),
+        target: String::new(),
+        installed: true,
+        provisioned: false,
+        code,
+        timed_out,
+        duration_ms: started.elapsed().as_millis(),
+        stdout: clip(stdout),
+        stderr: clip(stderr),
+    };
+    crate::activity::record_step(
+        &run.tool,
+        &run.command,
+        &format!("{}\n{}", run.stdout, run.stderr),
+        run.code,
+        !run.timed_out && run.code == 0,
+    );
+    audit(cfg, &run);
+    Ok(run)
+}
+
+/// Names the worker may use for the shell instead of a catalog ID.
+pub fn is_shell_tool(id: &str) -> bool {
+    matches!(id.trim().to_ascii_lowercase().as_str(), "sh" | "bash" | "shell" | "exec" | "cmd")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,6 +826,42 @@ mod tests {
         assert!(install_hint(nmap).contains("nmap"));
         assert!(installer_command("apt", "nmap").unwrap().contains("apt-get"));
         assert!(installer_command("go", "github.com/x/y").unwrap().contains("go install"));
+    }
+
+    #[test]
+    fn a_single_file_poc_installs_from_its_repository() {
+        // A CVE PoC published three days ago is on GitHub and nowhere else:
+        // no apt package, and no `pyproject.toml` for pipx to build.
+        let c = installer_command("git", "https://github.com/u/r poc.py ns-poc").unwrap();
+        assert!(c.contains("git clone --depth 1 https://github.com/u/r"), "{c}");
+        assert!(c.contains("/usr/local/bin/ns-poc"), "shim must land on PATH: {c}");
+        assert!(c.contains("poc.py"), "shim must run the entrypoint: {c}");
+        assert!(c.contains("chmod +x"), "{c}");
+    }
+
+    #[test]
+    fn a_malformed_git_recipe_installs_nothing() {
+        // Rather than clone into a path built from half a recipe.
+        assert!(installer_command("git", "https://github.com/u/r").is_none());
+        assert!(installer_command("git", "").is_none());
+    }
+
+    #[test]
+    fn the_new_iis_pocs_are_reachable_and_name_their_entrypoint() {
+        for (id, entry) in [
+            ("nemesiis_verify", "verify_only.py"),
+            ("nemesiis_rce", "nemesiis_rce.py"),
+            ("iis2bleed", "iis2bleed.py"),
+        ] {
+            let spec = find(id).unwrap_or_else(|| panic!("{id} is not in the catalog"));
+            let recipe = spec.install.get("git").unwrap_or_else(|| panic!("{id} has no git recipe"));
+            assert!(recipe.contains(entry), "{id}: recipe does not name {entry}");
+            assert!(
+                installer_command("git", recipe).is_some(),
+                "{id}: recipe is malformed — `<url> <entrypoint> <shim>`"
+            );
+            assert!(spec.intrusive, "{id}: a CVE PoC is intrusive");
+        }
     }
 
     #[tokio::test]
@@ -803,6 +962,82 @@ mod concurrent_provisioning_tests {
             t.await.unwrap();
         }
         assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 1, "two installs ran at once");
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    fn scoped(host: &str) -> ToolRunConfig {
+        ToolRunConfig {
+            scope: Some(ScopePolicy::for_target(host)),
+            sandbox: Some(String::new()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_worker_may_say_shell_in_the_words_a_worker_uses() {
+        for id in ["sh", "bash", "Shell", "EXEC", "cmd"] {
+            assert!(is_shell_tool(id), "{id} should reach the shell");
+        }
+        for id in ["ffuf", "sqlmap", "shellshock", ""] {
+            assert!(!is_shell_tool(id), "{id} is a catalog id, not the shell");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_typed_command_is_still_held_to_the_engagement_scope() {
+        // The whole point of the shell is that the model writes the command,
+        // which means the model can also write someone else's host into it.
+        let err = run_command("curl -s https://cdn.elsewhere.test/x", &scoped("https://example.com"))
+            .await
+            .expect_err("an out-of-scope URL must not run just because it was typed");
+        assert!(err.contains("outside the engagement's hard scope"), "{err}");
+        assert!(err.contains("elsewhere.test"), "the error should name the host: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_typed_command_is_still_held_to_the_operator_constraints() {
+        let mut cfg = scoped("https://example.com");
+        cfg.constraints = crate::constraints::parse_extraction(
+            r#"{"constraints":[{"type":"deny","class":"port-scan","text":"no port scanning"}]}"#,
+            "https://example.com",
+        );
+        let err = run_command("nmap -p- example.com", &cfg)
+            .await
+            .expect_err("a constraint the operator set applies to typed commands too");
+        assert!(err.contains("operator constraint"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn without_a_sandbox_there_is_nowhere_to_type() {
+        let cfg = ToolRunConfig {
+            scope: Some(ScopePolicy::for_target("https://example.com")),
+            sandbox: None,
+            ..Default::default()
+        };
+        let err = run_command("id", &cfg).await.expect_err("no container, no shell");
+        assert!(err.contains("sandbox"), "the error must say why: {err}");
+        assert!(err.contains("CATALOG"), "and what to do instead: {err}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_command_is_not_a_command() {
+        assert!(run_command("   ", &scoped("https://example.com")).await.is_err());
+    }
+
+    #[test]
+    fn a_pipeline_is_allowed_here_even_though_the_catalog_path_refuses_it() {
+        // `args_shell_allowed` guards catalog arguments; the shell is the way
+        // around it on purpose, so the two must disagree about this string.
+        let piped = "ffuf -w w.txt -u https://example.com/FUZZ | grep -v 302 > out.txt";
+        assert!(args_shell_allowed(piped).is_err(), "the catalog path still restricts this");
+        assert!(
+            scope_allows_args(Some(&ScopePolicy::for_target("https://example.com")), piped).is_ok(),
+            "and the shell path lets it through once it is in scope"
+        );
     }
 }
 
@@ -999,5 +1234,45 @@ mod provisioning_tests {
         let spec = find("httpx").unwrap();
         assert_eq!(spec.install.get("go").map(String::as_str),
             Some("github.com/projectdiscovery/httpx/cmd/httpx"));
+    }
+}
+
+/// Pinned to the commands a worker really issued in run `ns-1796789239`.
+#[cfg(test)]
+mod duplicated_binary_tests {
+    use super::{find, preview_command};
+
+    #[test]
+    fn the_model_writing_the_binary_does_not_double_it() {
+        // Verbatim args from that run's activity store, under tool id crt_sh.
+        let cmd = preview_command(
+            "crt_sh",
+            Some("curl -s -i -m 20 https://www.evidelo.com.br/api/"),
+            "www.evidelo.com.br",
+        )
+        .unwrap();
+        assert!(!cmd.contains("curl curl"), "doubled binary: {cmd}");
+        assert_eq!(cmd, "curl -s -i -m 20 https://www.evidelo.com.br/api/");
+    }
+
+    #[test]
+    fn the_catalog_id_is_stripped_too_when_it_differs_from_the_binary() {
+        let spec = find("crt_sh").expect("crt_sh in catalog");
+        assert_eq!(spec.binary, "curl", "test assumes crt_sh runs curl");
+        let cmd = preview_command("crt_sh", Some("crt_sh -s https://example.test/"), "example.test").unwrap();
+        assert_eq!(cmd, "curl -s https://example.test/");
+    }
+
+    #[test]
+    fn a_plain_flag_list_is_untouched() {
+        let cmd = preview_command("httpx", Some("-status-code -title"), "example.test").unwrap();
+        assert_eq!(cmd, "httpx -status-code -title example.test");
+    }
+
+    #[test]
+    fn an_argument_that_merely_mentions_the_binary_is_kept() {
+        // Only a LEADING duplicate is dropped; "curl" as a value stays.
+        let cmd = preview_command("httpx", Some("-u https://example.test/curl"), "example.test").unwrap();
+        assert_eq!(cmd, "httpx -u https://example.test/curl");
     }
 }

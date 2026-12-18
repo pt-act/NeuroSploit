@@ -68,25 +68,19 @@ function jsq(s) {
   const lit = "'" + String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
   return lit.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 }
-function getAuthToken() {
-  return localStorage.getItem('ns_token') || '';
-}
-function setAuthToken(token) {
-  if (token) localStorage.setItem('ns_token', token);
-  else localStorage.removeItem('ns_token');
-}
-async function api(path, opts) {
-  const token = getAuthToken();
-  if (token) {
-    opts = opts || {};
-    opts.headers = { ...(opts.headers || {}), Authorization: `Bearer ${token}` };
-  }
-  const res = await fetch(path, opts);
+// Remove the JWT stored by older consoles. The browser uses the HttpOnly cookie.
+try { localStorage.removeItem('ns_token'); } catch { /* storage may be disabled */ }
+
+async function apiFetch(path, opts) {
+  const res = await fetch(path, { ...opts, credentials: 'same-origin' });
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
-    setAuthToken('');
     window.location.href = '/login.html';
     throw new Error('session expired');
   }
+  return res;
+}
+async function api(path, opts) {
+  const res = await apiFetch(path, opts);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `${path} → ${res.status}`);
@@ -371,7 +365,7 @@ $('#fieldUploadFile')?.addEventListener('change', async (e) => {
   state.artifactMeta = null;
   status.textContent = `Uploading ${file.name}…`;
   try {
-    const res = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file });
+    const res = await apiFetch(`/api/upload?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'upload failed');
     state.artifactPath = data.path;
@@ -1089,8 +1083,15 @@ async function startExploitation() {
   $('#btnLaunch').disabled = true;
   $('#btnLaunch').textContent = 'Starting…';
   try {
-    const { id } = await api('/api/exploit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, extraArgs: typeof collectExtraArgs === 'function' ? collectExtraArgs() : {} }) });
-    attachLiveJob(id, body.target || body.repo, name, body.agents);
+    const res = await apiFetch('/api/exploit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+      body: JSON.stringify({ ...body, extraArgs: typeof collectExtraArgs === 'function' ? collectExtraArgs() : {} }),
+    });
+    const out = await res.json().catch(() => ({}));
+    // 409: this engagement is already running — attach to the existing job.
+    if (!res.ok && !(res.status === 409 && out.id)) throw new Error(out.error || `/api/exploit → ${res.status}`);
+    attachLiveJob(out.id, body.target || body.repo, name, body.agents);
   } catch (e) {
     toast(`Failed to start: ${e.message}`, 'error', 9000);
   } finally {
@@ -1126,6 +1127,8 @@ function attachLiveJob(id, target, name, pinnedAgents) {
     agentStatus: {},
   };
   localStorage.setItem(ACTIVE_JOB_KEY, id);
+  state.activeView = 'live';
+  markRunUrl('live', '');
   if ($('#agentGrid')) $('#agentGrid').innerHTML = '';
   if ($('#agentPanel')) $('#agentPanel').hidden = true;
 
@@ -1151,6 +1154,7 @@ function attachLiveJob(id, target, name, pinnedAgents) {
   show($('#sendPromptRow'), false);
   show($('#sendPromptHelp'), false);
   termSyncTargets();
+  refreshRuns().catch(() => {});
 
   const es = new EventSource(`/api/exploit/${id}/events`);
   state.currentJob.es = es;
@@ -1644,38 +1648,56 @@ function applySnapshot(snap) {
     if (state.currentJob) state.currentJob.agentStatus = snap.agentStatus;
     renderAgentPanel(snap.agentStatus);
   }
-  const phaseEl = $('#livePhase');
-  if (phaseEl) phaseEl.textContent = snap.phase;
   // The live view may have been torn down (errored stream, navigated away)
   // between the event being queued and this handler running.
-  if (!state.currentJob) return;
-  state.currentJob.runId = snap.runId;
-  state.currentJob.phase = snap.phase || state.currentJob.phase;
-  state.currentJob.done = !!snap.done;
-  state.currentJob.interactive = !!snap.interactive;
-  show($('#sendPromptRow'), snap.interactive && !snap.done);
-  show($('#sendPromptHelp'), snap.interactive && !snap.done);
-  if (snap.pinnedAgents?.length && !state.currentJob.pinnedAgents.length) {
-    state.currentJob.pinnedAgents = snap.pinnedAgents;
+  const job = state.currentJob;
+  if (!job) return;
+  if (snap.id) job.id = snap.id;
+  if (snap.phase) job.phase = snap.phase;
+  const prevRunId = job.runId;
+  if (snap.runId) job.runId = snap.runId;
+  if (snap.agents != null) job.agents = snap.agents;
+  if (snap.agentsDone != null) job.agentsDone = snap.agentsDone;
+  if (snap.reportUrl) job.reportUrl = snap.reportUrl;
+  if (snap.done !== undefined) job.done = !!snap.done;
+  if (snap.interactive !== undefined) job.interactive = !!snap.interactive;
+  if (Array.isArray(snap.findings)) {
+    // A reconnect replays a bounded feedTail; the snapshot is authoritative and
+    // must replace the local list or older findings silently vanish on F5.
+    job.findings = snap.findings;
+    renderFindings('live');
+    renderCoverageTab();
+    renderSevProgressBar($('#liveSevBar'), job.findings);
+  }
+  if (snap.pinnedAgents?.length && !job.pinnedAgents.length) {
+    job.pinnedAgents = snap.pinnedAgents;
     updatePinnedLine();
   }
-  if (state.currentJob) state.currentJob.phase = snap.phase;
-  const done = snap.agentsDone ?? 0;
-  const total = snap.agents;
+  const phaseEl = $('#livePhase');
+  if (phaseEl && job.phase) phaseEl.textContent = job.phase;
+  show($('#sendPromptRow'), job.interactive && !job.done);
+  show($('#sendPromptHelp'), job.interactive && !job.done);
+  const done = job.agentsDone ?? 0;
+  const total = job.agents;
   $('#progressLabel').textContent = total != null && total > 0 ? `${done} / ${total} agents` : `${done} agents done`;
   $('#progressBar').classList.toggle('indeterminate', !total);
   if (total > 0) $('#progressFill').style.width = `${Math.min(100, (done / total) * 100)}%`;
-  if (snap.reportUrl && snap.runId) {
-    $('#btnOpenReport').href = `/api/runs/${snap.runId}/asset/report.html`;
+  if (job.reportUrl && job.runId) {
+    $('#btnOpenReport').href = `/api/runs/${job.runId}/asset/report.html`;
     show($('#btnOpenReport'), true);
   }
-  const paused = (snap.phase || '').startsWith('paused');
+  const paused = (job.phase || '').startsWith('paused');
   $('#btnPauseRun').textContent = paused ? '▶ Continue' : '⏸ Pause';
   $('#btnPauseRun').classList.toggle('btn-warn', paused);
-  $('#btnPauseRun').disabled = !!snap.done || !snap.interactive;
-  $('#btnReportNow').disabled = !snap.interactive;
-  $('#btnDownloadLog').href = `/api/exploit/${snap.id}/log`;
-  if (snap.done) $('#phaseDot').classList.add('static');
+  $('#btnPauseRun').disabled = !!job.done || !job.interactive;
+  $('#btnReportNow').disabled = !job.interactive;
+  $('#btnDownloadLog').href = `/api/exploit/${job.id}/log`;
+  if (job.done) $('#phaseDot').classList.add('static');
+  if (job.runId && job.runId !== prevRunId) {
+    markRunUrl('live', job.runId);
+    refreshRuns().catch(() => {});
+  }
+  if (job.runId) renderSidebar();
 }
 
 $('#btnStopRun').addEventListener('click', async (e) => {
@@ -1976,13 +1998,13 @@ function loadScriptContent(card, runId, name) {
   if (!pre || pre.dataset.loaded) return;
   pre.textContent = 'loading…';
   pre.dataset.loaded = '1';
-  fetch(`/api/runs/${runId}/asset/pocs/${name}`).then((r) => r.text()).then((txt) => {
+  apiFetch(`/api/runs/${runId}/asset/pocs/${name}`).then((r) => r.text()).then((txt) => {
     pre.textContent = txt.slice(0, 8000);
   }).catch(() => { pre.textContent = 'failed to load'; });
 }
 
 function copyScript(btn, runId, name) {
-  fetch(`/api/runs/${runId}/asset/pocs/${name}`).then((r) => r.text()).then((txt) => {
+  apiFetch(`/api/runs/${runId}/asset/pocs/${name}`).then((r) => r.text()).then((txt) => {
     navigator.clipboard.writeText(txt).then(() => {
       btn.textContent = 'Copied!';
       setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
@@ -2298,9 +2320,23 @@ function trimMid(s, n) {
 // ---------------------------------------------------------------------------
 
 async function refreshRuns() {
-  try { state.runs = await api('/api/runs'); } catch { state.runs = []; }
+  let runs;
+  try { runs = await api('/api/runs'); } catch { renderSidebar(); return; }
+  const sig = (runs || []).map((r) => `${r.id}:${r.state}:${r.findings || 0}`).join('|');
+  const prevSig = state.runsSig;
+  state.runs = runs || [];
+  state.runsSig = sig;
   renderSidebar();
   loadDashboardStats();
+  // A run finishing/changing while the operator watches a non-live view must
+  // refresh that view too, otherwise the dashboard/pentests list stays stale
+  // until a manual reload.
+  if (prevSig !== undefined && prevSig !== sig) {
+    if (state.activeView === 'dash') renderDashboard();
+    else if (state.activeView === 'pentests') loadPentests();
+    else if (state.activeView === 'issues') loadIssues();
+    else if (state.activeView === 'home') renderHome();
+  }
 }
 
 const PHASE_ORDER = { starting: 0, recon: 0, planning: 1, exploiting: 2, validating: 2, chaining: 2, complete: 3 };
@@ -2501,10 +2537,8 @@ async function resolveJobId(run) {
   if (run.jobId) return run.jobId;
   try {
     const jobs = await api('/api/exploit');
-    const live = jobs.find((j) => !j.done && (j.runId === run.id || j.id === run.id));
-    if (live) return live.id;
-    const any = jobs.find((j) => j.runId === run.id || j.id === run.id);
-    return any ? any.id : null;
+    const live = jobs.find((j) => !j.done && !j.interrupted && (j.runId === run.id || j.id === run.id));
+    return live ? live.id : null;
   } catch { return null; }
 }
 
@@ -2516,16 +2550,33 @@ function markRunUrl(view, runId) {
   try {
     const u = new URL(location.href);
     u.pathname = ROUTES[view] || '/run';
-    u.searchParams.set('run', runId);
+    if (runId) u.searchParams.set('run', runId); else u.searchParams.delete('run');
     history.replaceState({ view }, '', u);
   } catch { /* non-browser context */ }
 }
 
 function openRun(run) {
+  if (!run || !run.id) return;
+  // Some callers (continuous testing) only know the run id. Resolve the
+  // backend's effective state first so a live run still attaches to its SSE
+  // job instead of landing on a static detail page.
+  if (!run.state) {
+    api(`/api/runs/${encodeURIComponent(run.id)}`).then((d) => {
+      openRun({
+        ...run,
+        state: d.status?.state || 'unknown',
+        target: run.target || d.status?.target || d.meta?.target || run.id,
+        name: run.name || d.name || '',
+      });
+    }).catch(() => openRun({ ...run, state: 'unknown' }));
+    return;
+  }
   state.currentDetailId = run.id;
   // Deep link: a run can be opened directly (and in a new tab) via ?run=<id>.
   markRunUrl('detail', run.id);
-  if (run.state === 'running' && state.currentJob && run.id === state.currentJob.runId) {
+  const cur = state.currentJob;
+  const attached = !!cur && (run.id === cur.runId || run.jobId === cur.id || run.id === cur.id);
+  if (run.state === 'running' && attached) {
     markRunUrl('live', run.id);
     show($('#wizardView'), false); show($('#detailView'), false); show($('#dashView'), false); show($('#liveView'), true);
     renderSidebar();
@@ -2545,8 +2596,8 @@ function openRun(run) {
         loadDetail(run.id); renderSidebar(); return;
       }
       localStorage.setItem(ACTIVE_JOB_KEY, jid);
-      markRunUrl('live', run.id);
       attachLiveJob(jid, run.target, run.name, []);
+      markRunUrl('live', run.id);
       renderSidebar();
     });
     return;
@@ -4891,6 +4942,8 @@ $('#btnNewEngagement')?.addEventListener('click', () => { if (window.matchMedia(
 // no longer a drawer.
 window.matchMedia(NARROW).addEventListener('change', (m) => { if (!m.matches) setSidebar(false); });
 
+var chat = { id: null, list: [], refs: [], streaming: false, picker: null, activePlan: null, planningMsg: '', planningWorkers: [], selectedWorkerId: null, wfTab: 'workflow', queue: [], abortCtrl: null };
+
 async function boot() {
   applyTheme();
   // Land on whatever the address says, so a reload and a shared link both
@@ -6463,13 +6516,22 @@ $('#btnNewPrReview')?.addEventListener('click', () => {
     if (!repo || !num) { if (errEl) errEl.textContent = 'Repository and PR number are required.'; return; }
     if (errEl) errEl.textContent = '';
     try {
-      await api('/api/start', {
+      const res = await apiFetch('/api/exploit', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target: `${repo}#${num}`, mode: 'pr' }),
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({
+          target: `${repo}#${num}`,
+          name: `PR ${repo}#${num}`,
+          mode: 'pr',
+          rawArgs: ['pr', repo, num],
+        }),
       });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok && !(res.status === 409 && out.id)) throw new Error(out.error || `/api/exploit → ${res.status}`);
+      if (!out.id) throw new Error('no job id returned');
       $('#prReviewModal').hidden = true;
-      switchView('live');
+      localStorage.setItem(ACTIVE_JOB_KEY, out.id);
+      attachLiveJob(out.id, `${repo}#${num}`, `PR ${repo}#${num}`, []);
     } catch (e) {
       if (errEl) errEl.textContent = e.message || 'Failed to start review';
     }
@@ -8089,7 +8151,7 @@ async function deleteAllRuns() {
   const n = (state.runs || []).length;
   if (!confirm(`Delete all ${n} run(s) permanently?\n\nFindings, evidence, PoCs and reports are removed. This cannot be undone.`)) return;
   try {
-    const r = await api('/api/runs', { method: 'DELETE' });
+    const r = await api('/api/runs', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: 'DELETE ALL' }) });
     toast(`${r.deleted ?? n} run(s) deleted`, 'ok');
     await refreshRuns();
   } catch (e) { toast(e.message, 'error'); }
@@ -9565,7 +9627,7 @@ async function renderAuthzCard() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const res = await fetch(`/api/authorization/letter?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file });
+      const res = await apiFetch(`/api/authorization/letter?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || 'upload failed');
       state.grAuth.authLetter = d;
@@ -11018,7 +11080,7 @@ $('#btnC2TaskRun')?.addEventListener('click', async () => {
 // because a reference that silently vanishes reads as the model not knowing.
 // ---------------------------------------------------------------------------
 
-const chat = { id: null, list: [], refs: [], streaming: false, picker: null };
+// chat is forward-declared before boot() to avoid TDZ — see _chatState above boot.
 
 async function loadChat() {
   try {
@@ -11026,8 +11088,9 @@ async function loadChat() {
   } catch { chat.list = []; }
   renderChatList();
   await loadChatModels();
-  if (!chat.id && chat.list.length) openChat(chat.list[0].id);
-  else if (!chat.list.length) renderChatStream(null);
+  if (chat.id && !chat.streaming) openChat(chat.id);
+  else if (!chat.id && chat.list.length) openChat(chat.list[0].id);
+  else if (!chat.list.length) { chat.activePlan = null; renderChatStream(null); renderChatWorkflow(); }
 }
 
 async function loadChatModels() {
@@ -11079,28 +11142,217 @@ function renderChatList() {
   }));
 }
 
+let chatStreamCtrl = null;
+
+async function consumeChatSse(response, chatId) {
+  const stream = $('#chatStream');
+  const reader = response.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let answer = '';
+  let notes = '';
+  const tools = [];
+  let grounding = null;
+  let progress = '';
+  let plan = null;
+
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const frame = buf.slice(0, i);
+      buf = buf.slice(i + 2);
+      const line = frame.split('\n').find((l) => l.startsWith('data: '));
+      if (!line) continue;
+      let ev;
+      try { ev = JSON.parse(line.slice(6)); } catch { continue; }
+      if (chat.id !== chatId) continue;
+
+      if (ev.type === 'context') {
+        const bits = [];
+        if (ev.resolved?.length) bits.push(`${ev.resolved.length} reference(s) attached`);
+        if (ev.missing?.length) bits.push(`<b>could not resolve: ${esc(ev.missing.join(', '))}</b>`);
+        if (bits.length) notes = `<div class="chat-note">${bits.join(' · ')}</div>`;
+      } else if (ev.type === 'plan_status') {
+        progress = ev.message || 'Planning workers…';
+        chat.planningMsg = progress;
+        if (ev.workers) chat.planningWorkers = ev.workers.map(w => typeof w === 'string' ? w : w.name || w.id);
+        chat.activePlan = null;
+        renderChatWorkflow();
+      } else if (ev.type === 'plan') {
+        plan = {
+          reply: ev.reply || '',
+          target: ev.target || null,
+          workers: (ev.workers || []).map((w) => ({ ...w, status: 'queued', tools: [], output: '', progress: '', error: null })),
+        };
+        chat.planningMsg = '';
+        chat.activePlan = plan;
+        chat.selectedWorkerId = plan.workers[0]?.id || null;
+        renderChatWorkflow();
+        progress = '';
+      } else if (ev.type === 'worker_start' && plan) {
+        const w = plan.workers.find((x) => x.id === ev.id);
+        if (w) { w.status = 'running'; w.progress = 'starting…'; }
+        chat.selectedWorkerId = ev.id;
+        renderChatWorkflow();
+      } else if (ev.type === 'worker_progress' && plan) {
+        const w = plan.workers.find((x) => x.id === ev.id);
+        if (w) w.progress = ev.line || '';
+        renderChatWorkflow();
+      } else if (ev.type === 'worker_tool' && plan) {
+        const w = plan.workers.find((x) => x.id === ev.id);
+        if (w) { w.tools.push(ev); w.progress = ''; }
+        renderChatWorkflow();
+      } else if (ev.type === 'worker_done' && plan) {
+        const w = plan.workers.find((x) => x.id === ev.id);
+        if (w) {
+          w.status = ev.status || 'done';
+          w.output = ev.output || '';
+          w.error = ev.error || null;
+          w.progress = '';
+        }
+        renderChatWorkflow();
+      } else if (ev.type === 'text') {
+        answer += ev.text;
+      } else if (ev.type === 'error') {
+        answer += `\n\n**Error:** ${ev.message}`;
+      } else if (ev.type === 'usage' && ev.usd) {
+        notes += `<div class="chat-note">$${Number(ev.usd).toFixed(4)} spent this engagement</div>`;
+      } else if (ev.type === 'tools') {
+        notes += `<div class="chat-note">tools armed · scope ${esc((ev.scope || []).join(', ') || ev.target)}</div>`;
+      } else if (ev.type === 'progress') {
+        progress = ev.line;
+      } else if (ev.type === 'tool') {
+        tools.push(ev);
+        progress = '';
+      } else if (ev.type === 'grounding') {
+        grounding = ev;
+      }
+
+      const pend = $('#chatPending');
+      if (pend) {
+        const body = pend.querySelector('.chat-msg-body');
+        if (answer) body.innerHTML = mdLite(answer, grounding);
+        else if (progress) body.innerHTML = `<i class="spin"></i> ${esc(progress)}`;
+        else if (plan) body.innerHTML = `<i class="spin"></i> running ${plan.workers.length} worker(s)…`;
+        if (plan) {
+          let planEl = pend.querySelector('.chat-plan');
+          const html = chatWorkerPlan(plan);
+          if (!planEl) pend.insertAdjacentHTML('afterbegin', html);
+          else planEl.outerHTML = html;
+        }
+        let cards = pend.querySelector(':scope > .chat-tools');
+        if (tools.length) {
+          if (!cards) pend.insertAdjacentHTML('afterbegin', chatToolCards(tools));
+          else cards.outerHTML = chatToolCards(tools);
+        }
+      }
+      if (stream) stream.scrollTop = stream.scrollHeight;
+    }
+  }
+
+  const pend = $('#chatPending');
+  if (pend) {
+    pend.removeAttribute('id');
+    pend.classList.remove('pending');
+    pend.querySelector('.chat-msg-body').innerHTML = mdLite(answer || '(no answer)', grounding) + notes;
+    pend.insertAdjacentHTML('beforeend', chatGrounding(grounding));
+  }
+}
+
+async function attachChatStream(id) {
+  if (chatStreamCtrl) chatStreamCtrl.abort();
+  chatStreamCtrl = new AbortController();
+  chat.streaming = true;
+  const sendBtn = $('#btnChatSend'); if (sendBtn) sendBtn.disabled = true;
+  try {
+    const r = await apiFetch(`/api/chat/${encodeURIComponent(id)}/stream`, { signal: chatStreamCtrl.signal });
+    if (r.ok) {
+      await consumeChatSse(r, id);
+      chat.list = await api('/api/chat').catch(() => chat.list);
+      renderChatList();
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') toast(err.message, 'error');
+  } finally {
+    chat.streaming = false;
+    if (sendBtn) sendBtn.disabled = false;
+  }
+}
+
 async function openChat(id) {
   try {
+    if (chatStreamCtrl) { chatStreamCtrl.abort(); chatStreamCtrl = null; }
     const c = await api(`/api/chat/${encodeURIComponent(id)}`);
     chat.id = c.id;
     chat.refs = [];
+    const lastWithPlan = [...(c.messages || [])].reverse().find((m) => m.plan && Array.isArray(m.plan.workers) && m.plan.workers.length);
+    chat.activePlan = c.activePlan || (lastWithPlan ? lastWithPlan.plan : null);
+    chat.planningMsg = c.planningMsg || '';
+    chat.selectedWorkerId = chat.activePlan?.workers?.[0]?.id || null;
     renderChatRefs();
     renderChatList();
     renderChatStream(c);
+    if (c.running) {
+      const stream = $('#chatStream');
+      if (stream) {
+        if (stream.querySelector('.chat-empty')) stream.innerHTML = '';
+        stream.insertAdjacentHTML('beforeend',
+          '<div class="chat-msg assistant pending" id="chatPending"><div class="chat-msg-body"><i class="spin"></i> reattaching…</div></div>');
+        stream.scrollTop = stream.scrollHeight;
+      }
+      renderChatWorkflow();
+      attachChatStream(c.id);
+    } else {
+      renderChatWorkflow();
+    }
     const t = $('#chatTitle'); if (t) t.textContent = c.title || 'Chat';
     if (c.model) { const sel = $('#chatModel'); if (sel) sel.value = c.model; }
   } catch (e) { toast(e.message, 'error'); }
 }
 
+const CHAT_SUGGESTIONS = [
+  { tag: 'Parallel Recon + Vulns', icon: 'globe', text: 'Run recon on https://example.com, then test SQLi, XSS and auth bypass in parallel and write a findings report' },
+  { tag: 'API Security', icon: 'shield', text: 'Map API endpoints and test IDOR, broken object-level auth and JWT weaknesses on the target' },
+  { tag: 'Infra / Host', icon: 'server', text: 'Enumerate open ports, TLS configuration, HTTP headers and exposed admin panels on the target' },
+  { tag: 'Analyze Past Run', icon: 'chart', text: 'Summarize the highest-severity validated findings from @run and recommend the next exploitation steps' },
+];
+const SUGG_ICONS = {
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c3 2.6 3 14.4 0 17M12 3.5c-3 2.6-3 14.4 0 17"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.2 19.5 6v5.6c0 4.4-3.1 7.5-7.5 9.2-4.4-1.7-7.5-4.8-7.5-9.2V6z"/><path d="m9 12 2.2 2.2L15.2 10"/></svg>',
+  server: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>',
+  chart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 20V11M10 20V4M16 20v-6M21 20H3"/></svg>',
+};
+
 function renderChatStream(c) {
   const el = $('#chatStream');
   if (!el) return;
-  if (!c) {
+  if (!c || !(c.messages || []).length) {
     el.innerHTML = `<div class="chat-empty">
-      <b>Ask about this engagement</b>
-      <p>Answers come from your own runs and findings, not from what a model remembers about a vulnerability class.</p>
-      <p class="chat-empty-hint">Type <code>@</code> to attach a run, a finding or a target.</p>
+      <div class="chat-empty-hero"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="3"/></svg></div>
+      <b>What should your agents do?</b>
+      <p>Describe a goal. NeuroSploit designs a workflow of specialist security workers, wires their tools, and runs it live.</p>
+      <p class="chat-empty-hint">Set a Target URL above or type <code>@</code> to attach a run, finding or target.</p>
+      <div class="chat-suggestions">${CHAT_SUGGESTIONS.map((s) => `
+        <button type="button" class="chat-sugg" data-sugg="${esc(s.text)}">
+          <span class="chat-sugg-icon">${SUGG_ICONS[s.icon] || ''}</span>
+          <span class="chat-sugg-body">
+            <span class="chat-sugg-tag">${esc(s.tag)}</span>
+            <span class="chat-sugg-text">${esc(s.text)}</span>
+          </span>
+        </button>`).join('')}
+      </div>
     </div>`;
+    $$('[data-sugg]', el).forEach((b) => b.addEventListener('click', () => {
+      const box = $('#chatBox');
+      if (box) {
+        box.value = b.dataset.sugg;
+        box.focus();
+        box.dispatchEvent(new Event('input'));
+      }
+    }));
     return;
   }
   el.innerHTML = (c.messages || []).map(chatBubble).join('');
@@ -11110,11 +11362,166 @@ function renderChatStream(c) {
 function chatBubble(m) {
   const who = m.role === 'assistant' ? 'assistant' : 'user';
   return `<div class="chat-msg ${who}">
+    ${chatWorkerPlan(m.plan)}
     ${chatToolCards(m.tools)}
     <div class="chat-msg-body">${mdLite(m.content || '', m.grounding)}</div>
     ${chatGrounding(m.grounding)}
   </div>`;
 }
+
+function chatWorkerPlan(plan) {
+  if (!plan || !Array.isArray(plan.workers) || !plan.workers.length) return '';
+  const total = plan.workers.length;
+  const done = plan.workers.filter((w) => w.status === 'done' || w.status === 'error').length;
+  const running = plan.workers.filter((w) => w.status === 'running').length;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const statusLabel = running ? `running (${running})` : done === total ? 'completed' : 'queued';
+  const targetChip = plan.target ? `<span class="chat-plan-target">${esc(plan.target)}</span>` : '';
+  const workerChips = plan.workers.slice(0, 6).map(w => {
+    const st = w.status || 'queued';
+    return `<span class="chat-plan-worker-chip"><span class="wdot st-${st}"></span>${esc(w.name || w.id)}</span>`;
+  }).join('');
+  const moreChip = total > 6 ? `<span class="chat-plan-worker-chip" style="color:var(--text-faint)">+${total - 6} more</span>` : '';
+  return `<div class="chat-plan chat-plan-compact" data-select-plan="1">
+    <div class="chat-plan-head">
+      <span class="chat-plan-title">Workflow · ${done}/${total} workers · ${esc(statusLabel)}</span>
+      ${targetChip}
+    </div>
+    <div class="chat-plan-bar"><div class="chat-plan-bar-fill" style="width:${pct}%"></div></div>
+    ${plan.reply ? `<div class="chat-plan-reply">${esc(plan.reply)}</div>` : ''}
+    <div class="chat-plan-workers">${workerChips}${moreChip}</div>
+  </div>`;
+}
+
+function computeWorkerWaves(workers) {
+  const waves = [];
+  const done = new Set();
+  let remaining = workers.slice();
+  while (remaining.length) {
+    const ready = remaining.filter((w) => (w.after || []).every((d) => done.has(d)));
+    const wave = ready.length ? ready : [remaining[0]];
+    waves.push(wave);
+    wave.forEach((w) => done.add(w.id));
+    const waveIds = new Set(wave.map((w) => w.id));
+    remaining = remaining.filter((w) => !waveIds.has(w.id));
+  }
+  return waves;
+}
+
+function renderChatWorkflow() {
+  const body = $('#chatWfBody');
+  const badge = $('#wfTargetBadge');
+  if (!body) return;
+  if (badge) {
+    if (chat.activePlan?.target) {
+      badge.textContent = chat.activePlan.target;
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+  }
+  if (chat.planningMsg && !chat.activePlan) {
+    const designingChips = (chat.planningWorkers || []).slice(0, 5).map((w, i) =>
+      `<span class="wf-designing-chip" style="animation-delay:${i * .08}s"><span class="wdc-dot" style="background:var(--accent,#9b87ff);animation:chatPulse 1.2s ${i*.15}s ease infinite"></span>${esc(w)}</span>`
+    ).join('');
+    body.innerHTML = `<div class="wf-empty">
+      <div class="wf-pulse"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="color:var(--accent,#9b87ff);animation:chatSpin 2s linear infinite"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg></div>
+      <div class="wf-empty-title">Designing your workflow…</div>
+      <div class="wf-empty-sub">${esc(chat.planningMsg)}</div>
+      ${designingChips ? `<div class="wf-designing-nodes">${designingChips}</div>` : ''}
+    </div>`;
+    return;
+  }
+  const plan = chat.activePlan;
+  if (!plan || !Array.isArray(plan.workers) || !plan.workers.length) {
+    body.innerHTML = `<div class="wf-empty">
+      <div class="wf-empty-ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="color:var(--accent,#9b87ff)"><path d="M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z"/></svg></div>
+      <div class="wf-empty-title">Workflow canvas</div>
+      <div class="wf-empty-sub">Ask NeuroSploit to run a task in <b>Orchestrate</b> mode — specialist workers wire together, run tools in parallel, and stream their results live.</div>
+    </div>`;
+    return;
+  }
+
+  const workers = plan.workers;
+  const sel = workers.find((w) => w.id === chat.selectedWorkerId) || workers[0];
+  if (sel) chat.selectedWorkerId = sel.id;
+
+  if (chat.wfTab === 'loop') {
+    body.innerHTML = `<div class="wf-loop-list">
+      ${workers.map((w) => {
+        const st = w.status || 'queued';
+        return `<div class="wf-loop-card status-${esc(st)}">
+          <div class="wf-loop-head">
+            <span class="chat-worker-name">${esc(w.name)}</span>
+            <span class="chat-worker-role">${esc(w.role || 'worker')}</span>
+            <span class="chat-worker-status status-${esc(st)}">${st === 'running' ? '<i class="spin"></i> ' : ''}${esc(st)}</span>
+          </div>
+          <div class="wf-loop-inst">${esc(w.instruction || '')}</div>
+          ${w.progress ? `<div class="chat-worker-prog"><i class="spin"></i> ${esc(w.progress)}</div>` : ''}
+          ${chatToolCards(w.tools)}
+          ${w.error ? `<div class="chat-worker-err">${esc(w.error)}</div>` : ''}
+          ${w.output ? `<div class="wf-loop-out">${mdLite(w.output)}</div>` : ''}
+        </div>`;
+      }).join('')}
+    </div>`;
+    return;
+  }
+
+  const waves = computeWorkerWaves(workers);
+  const dagHtml = `<div class="wf-dag-waves">
+    ${waves.map((wave, wi) => `
+      ${wi > 0 ? '<div class="wf-wave-arrow">→</div>' : ''}
+      <div class="wf-wave">
+        <div class="wf-wave-label">Wave ${wi + 1}</div>
+        ${wave.map((w) => {
+          const st = w.status || 'queued';
+          const active = sel && sel.id === w.id ? ' selected' : '';
+          const toolN = w.tools?.length || 0;
+          const progLine = w.progress && st === 'running' ? `<div style="font-size:10px;color:var(--text-dim);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><i class="spin" style="font-size:9px"></i> ${esc(w.progress)}</div>` : '';
+          return `<button type="button" class="wf-node status-${esc(st)}${active}" data-wf-worker="${esc(w.id)}" style="animation-delay:${wi * 0.08 + wave.indexOf(w) * 0.04}s">
+            <div class="wf-node-top">
+              <span class="wf-node-dot status-${esc(st)}"></span>
+              <span class="wf-node-name">${esc(w.name)}</span>
+            </div>
+            <div class="wf-node-meta">
+              <span>${esc(w.role || 'worker')}</span>
+              <span>${toolN ? toolN + ' tool' + (toolN > 1 ? 's' : '') : 'idle'}</span>
+            </div>
+            ${progLine}
+          </button>`;
+        }).join('')}
+      </div>
+    `).join('')}
+  </div>`;
+
+  const selSt = sel?.status || 'queued';
+  const inspHtml = sel ? `<div class="wf-inspector">
+    <div class="wf-insp-head">
+      <div>
+        <div class="wf-insp-title">${esc(sel.name)}</div>
+        <div class="wf-insp-sub">${esc(sel.role || 'worker')} · ${sel.after?.length ? `depends on ${sel.after.map(esc).join(', ')}` : 'root wave'}${sel.tools ? ` · ${sel.tools.length} tool call${sel.tools.length !== 1 ? 's' : ''}` : ''}</div>
+      </div>
+      <span class="chat-worker-status status-${esc(selSt)}">${selSt === 'running' ? '<i class="spin"></i> ' : ''}${esc(selSt)}</span>
+    </div>
+    ${sel.instruction ? `<div class="wf-insp-inst">${esc(sel.instruction)}</div>` : ''}
+    ${sel.progress ? `<div class="wf-insp-progress"><svg class="spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg> ${esc(sel.progress)}</div>` : ''}
+    ${chatToolCards(sel.tools)}
+    ${sel.error ? `<div class="chat-worker-err">${esc(sel.error)}</div>` : ''}
+    ${sel.output ? `<div class="wf-insp-out"><div class="wf-insp-out-lbl">Output</div><div class="wf-insp-out-body">${mdLite(sel.output)}</div></div>` : ''}
+  </div>` : '';
+
+  body.innerHTML = dagHtml + inspHtml;
+  $$('[data-wf-worker]', body).forEach((btn) => btn.addEventListener('click', () => {
+    chat.selectedWorkerId = btn.dataset.wfWorker;
+    renderChatWorkflow();
+  }));
+}
+
+$$('[data-wf-tab]').forEach((btn) => btn.addEventListener('click', () => {
+  chat.wfTab = btn.dataset.wfTab || 'workflow';
+  $$('[data-wf-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+  renderChatWorkflow();
+}));
 
 /// What the assistant actually ran. Collapsed, because the command matters more
 /// often than the output, and open on a non-zero exit, because that is when it
@@ -11298,27 +11705,79 @@ $('#chatBox')?.addEventListener('keydown', (e) => {
   }
 });
 
-$('#chatForm')?.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  if (chat.streaming) return;
+// ── Mode tabs ──
+$$('[data-chat-mode]').forEach(btn => btn.addEventListener('click', () => {
+  const mode = btn.dataset.chatMode;
+  $$('[data-chat-mode]').forEach(b => b.classList.toggle('active', b === btn));
+  const sel = $('#chatMode'); if (sel) sel.value = mode;
+  const orch = mode === 'orchestrate';
+  const targetEl = $('#chatTarget');
+  const toolsWrap = $('#chatToolsWrap');
   const box = $('#chatBox');
-  const message = (box?.value || '').trim();
-  if (!message) return;
+  if (targetEl) targetEl.hidden = !orch;
+  if (toolsWrap) toolsWrap.hidden = orch;
+  if (box) box.placeholder = orch
+    ? 'Describe a pentest task — @ to attach runs. Enter to send.'
+    : 'Ask a question — @ to reference a run, finding or target. Enter to send.';
+}));
 
+// ── Model pill → open hidden select ──
+$('#chatModelPill')?.addEventListener('click', () => {
+  const sel = $('#chatModel');
+  if (sel) { sel.style.cssText = 'position:absolute;opacity:0;pointer-events:auto;width:1px;height:1px;top:0;left:0'; sel.focus(); sel.click(); }
+});
+$('#chatModel')?.addEventListener('change', () => {
+  const sel = $('#chatModel');
+  const lbl = $('#chatModelLabel');
+  if (lbl && sel) {
+    const txt = sel.selectedOptions[0]?.textContent || 'Default';
+    lbl.textContent = txt.length > 22 ? txt.slice(0, 20) + '…' : txt;
+  }
+  sel.style.cssText = '';
+  sel.className = 'chat-model-hidden';
+});
+
+// ── Stop button ──
+$('#chatStopBtn')?.addEventListener('click', async () => {
+  if (chat.abortCtrl) chat.abortCtrl.abort();
+  if (chat.id) {
+    try { await api(`/api/chat/${encodeURIComponent(chat.id)}/stop`, { method: 'POST' }); } catch {}
+  }
+});
+
+function chatSetStreaming(on) {
+  chat.streaming = on;
+  const sendBtn = $('#btnChatSend');
+  const stopBtn = $('#chatStopBtn');
+  if (sendBtn) sendBtn.disabled = on;
+  if (stopBtn) stopBtn.classList.toggle('visible', on);
+}
+
+// ── Queue badge ──
+function chatUpdateQueueBadge() {
+  const badge = $('#chatQueueBadge');
+  const count = $('#chatQueueCount');
+  if (badge) badge.classList.toggle('visible', chat.queue.length > 0);
+  if (count) count.textContent = chat.queue.length;
+}
+
+async function chatProcessQueue() {
+  while (chat.queue.length > 0) {
+    const next = chat.queue.shift();
+    chatUpdateQueueBadge();
+    await chatSendMessage(next.message, next.refs);
+  }
+}
+
+async function chatSendMessage(message, refs) {
   if (!chat.id) {
     try {
       const c = await api('/api/chat', { method: 'POST' });
       chat.id = c.id;
-    } catch (err) { return toast(err.message, 'error'); }
+    } catch (err) { toast(err.message, 'error'); return; }
   }
 
   const stream = $('#chatStream');
-  const refs = chat.refs.slice();
-  box.value = '';
-  box.style.height = 'auto';
-  chat.refs = [];
-  renderChatRefs();
-
   if (stream) {
     if (stream.querySelector('.chat-empty')) stream.innerHTML = '';
     stream.insertAdjacentHTML('beforeend', chatBubble({ role: 'user', content: message }));
@@ -11327,107 +11786,59 @@ $('#chatForm')?.addEventListener('submit', async (e) => {
     stream.scrollTop = stream.scrollHeight;
   }
 
-  chat.streaming = true;
-  const sendBtn = $('#btnChatSend'); if (sendBtn) sendBtn.disabled = true;
+  chatSetStreaming(true);
+  chat.abortCtrl = new AbortController();
 
   try {
-    const r = await fetch(`/api/chat/${encodeURIComponent(chat.id)}/send`, {
+    const mode = $('#chatMode')?.value || 'orchestrate';
+    const target = ($('#chatTarget')?.value || '').trim();
+    const r = await apiFetch(`/api/chat/${encodeURIComponent(chat.id)}/send`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
-      },
-      body: JSON.stringify({
-        message,
-        refs,
-        model: $('#chatModel')?.value || '',
-        tools: !!$('#chatTools')?.checked,
-      }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message, refs, model: $('#chatModel')?.value || '', tools: !!$('#chatTools')?.checked, mode, target }),
+      signal: chat.abortCtrl.signal,
     });
     if (!r.ok) throw new Error(`send failed (${r.status})`);
-
-    const reader = r.body.getReader();
-    const dec = new TextDecoder();
-    let buf = '';
-    let answer = '';
-    let notes = '';
-    const tools = [];
-    let grounding = null;
-    let progress = '';
-
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf('\n\n')) >= 0) {
-        const frame = buf.slice(0, i);
-        buf = buf.slice(i + 2);
-        const line = frame.split('\n').find((l) => l.startsWith('data: '));
-        if (!line) continue;
-        let ev;
-        try { ev = JSON.parse(line.slice(6)); } catch { continue; }
-
-        if (ev.type === 'context') {
-          const bits = [];
-          if (ev.resolved?.length) bits.push(`${ev.resolved.length} reference(s) attached`);
-          // A reference that did not resolve has to be visible: otherwise the
-          // answer reads as the model not knowing, rather than not being told.
-          if (ev.missing?.length) bits.push(`<b>could not resolve: ${esc(ev.missing.join(', '))}</b>`);
-          if (bits.length) notes = `<div class="chat-note">${bits.join(' · ')}</div>`;
-        } else if (ev.type === 'text') {
-          answer += ev.text;
-        } else if (ev.type === 'error') {
-          answer += `\n\n**Error:** ${ev.message}`;
-        } else if (ev.type === 'usage' && ev.usd) {
-          notes += `<div class="chat-note">$${Number(ev.usd).toFixed(4)} spent this engagement</div>`;
-        } else if (ev.type === 'tools') {
-          // The boundary, before the first packet: what the chat may touch is
-          // the operator's business, not an implementation detail.
-          notes += `<div class="chat-note">tools armed · scope ${esc((ev.scope || []).join(', ') || ev.target)}</div>`;
-        } else if (ev.type === 'progress') {
-          progress = ev.line;
-        } else if (ev.type === 'tool') {
-          tools.push(ev);
-          progress = '';
-        } else if (ev.type === 'grounding') {
-          grounding = ev;
-        }
-
-        const pend = $('#chatPending');
-        if (pend) {
-          const body = pend.querySelector('.chat-msg-body');
-          if (answer) body.innerHTML = mdLite(answer, grounding);
-          else if (progress) body.innerHTML = `<i class="spin"></i> ${esc(progress)}`;
-          // Tool cards appear as the loop runs, above the answer being written.
-          let cards = pend.querySelector('.chat-tools');
-          if (tools.length) {
-            if (!cards) pend.insertAdjacentHTML('afterbegin', chatToolCards(tools));
-            else cards.outerHTML = chatToolCards(tools);
-          }
-        }
-        if (stream) stream.scrollTop = stream.scrollHeight;
-      }
-    }
-
-    const pend = $('#chatPending');
-    if (pend) {
-      pend.removeAttribute('id');
-      pend.classList.remove('pending');
-      pend.querySelector('.chat-msg-body').innerHTML = mdLite(answer || '(no answer)', grounding) + notes;
-      pend.insertAdjacentHTML('beforeend', chatGrounding(grounding));
-    }
+    await consumeChatSse(r, chat.id);
     chat.list = await api('/api/chat').catch(() => chat.list);
     renderChatList();
   } catch (err) {
-    const pend = $('#chatPending');
-    if (pend) {
-      pend.removeAttribute('id');
-      pend.classList.remove('pending');
-      pend.querySelector('.chat-msg-body').innerHTML = `<span class="chat-err">${esc(err.message)}</span>`;
+    if (err.name === 'AbortError') {
+      const pend = $('#chatPending');
+      if (pend) { pend.removeAttribute('id'); pend.classList.remove('pending'); pend.querySelector('.chat-msg-body').innerHTML = '<span class="chat-err">Stopped by user</span>'; }
+    } else {
+      const pend = $('#chatPending');
+      if (pend) { pend.removeAttribute('id'); pend.classList.remove('pending'); pend.querySelector('.chat-msg-body').innerHTML = `<span class="chat-err">${esc(err.message)}</span>`; }
     }
   } finally {
-    chat.streaming = false;
-    if (sendBtn) sendBtn.disabled = false;
+    chat.abortCtrl = null;
+    chatSetStreaming(false);
   }
+}
+
+$('#chatForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const box = $('#chatBox');
+  const message = (box?.value || '').trim();
+  if (!message) return;
+  const refs = chat.refs.slice();
+  box.value = '';
+  box.style.height = 'auto';
+  chat.refs = [];
+  renderChatRefs();
+
+  if (chat.streaming) {
+    chat.queue.push({ message, refs });
+    chatUpdateQueueBadge();
+    const stream = $('#chatStream');
+    if (stream) {
+      stream.insertAdjacentHTML('beforeend',
+        `<div class="chat-msg user" style="opacity:.5"><div class="chat-msg-body">${esc(message)} <span style="font-size:10px;opacity:.6">(queued)</span></div></div>`);
+      stream.scrollTop = stream.scrollHeight;
+    }
+    return;
+  }
+
+  await chatSendMessage(message, refs);
+  if (chat.queue.length) await chatProcessQueue();
 });

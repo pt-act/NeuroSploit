@@ -208,10 +208,13 @@ async function chatWrite(c) {
 /// Drive `neurosploit chat`, which streams JSON lines. Resolved separately
 /// from runCli because that one buffers to completion, and the point here is
 /// that the operator sees the answer as it lands.
+const activeChats = new Map();
+
 function chatAsk(request, onEvent) {
-  return new Promise((resolve) => {
+  const p = new Promise((resolve) => {
     if (!BIN) return resolve({ error: 'neurosploit binary not found' });
     const child = spawn(BIN, ['chat'], { cwd: ROOT, env: { ...process.env, ...envOverrides() } });
+    p._child = child;
     let buf = '';
     let stderr = '';
     child.stdout.on('data', (d) => {
@@ -220,7 +223,7 @@ function chatAsk(request, onEvent) {
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i).trim();
         buf = buf.slice(i + 1);
-        if (!line.startsWith('{')) continue;   // the CLI's [auto] banner lines
+        if (!line.startsWith('{')) continue;
         try { onEvent(JSON.parse(line)); } catch { /* not ours */ }
       }
     });
@@ -230,6 +233,54 @@ function chatAsk(request, onEvent) {
     child.stdin.write(JSON.stringify(request));
     child.stdin.end();
   });
+  return p;
+}
+
+
+// Atomic state writes: land the bytes in a `.tmp-` sibling, fsync, rotate the
+// previous version to `<p>.bak`, then rename into place — a crash mid-save can
+// lose the in-flight write but never the file already on disk.
+let atomicWriteSeq = 0;
+
+function atomicWriteSync(p, data) {
+  const tmp = `${p}.tmp-${process.pid}-${Date.now()}-${++atomicWriteSeq}`;
+  try {
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (fs.existsSync(p)) fs.renameSync(p, `${p}.bak`);
+    fs.renameSync(tmp, p);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+    throw err;
+  }
+}
+
+// Read a JSON state file with two-deep recovery: a corrupt main falls back to
+// the `.bak` kept by the last atomic write; unrecoverable bytes are quarantined
+// to `<file>.corrupt-<ts>` — moved out of the save path, with a loud warning
+// naming the quarantined file — instead of being overwritten by the next save.
+// A missing file just gives `fallback`.
+function readJson(p, fallback) {
+  const corrupt = [];
+  for (const cand of [p, `${p}.bak`]) {
+    let text;
+    try { text = fs.readFileSync(cand, 'utf8'); } catch { continue; }
+    try { return JSON.parse(text); } catch { corrupt.push(cand); }
+  }
+  for (const cand of corrupt) {
+    const q = `${cand}.corrupt-${Date.now()}`;
+    try {
+      fs.copyFileSync(cand, q);
+      fs.unlinkSync(cand);
+      console.error(`WARNING: corrupt state file quarantined → ${q} (was ${cand})`);
+    } catch { /* quarantine is best-effort */ }
+  }
+  return fallback;
 }
 
 
@@ -240,16 +291,18 @@ const NAMES_FILE = path.join(ROOT, '.neurosploit', 'web-engagement-names.json');
 // the sidebar/run history can label a run by its engagement name across
 // restarts, not just by target/run-id.
 const engagementNames = new Map();
-try {
-  const raw = JSON.parse(fs.readFileSync(NAMES_FILE, 'utf8'));
-  for (const [k, v] of Object.entries(raw)) engagementNames.set(k, v);
-} catch { /* no file yet — fine */ }
+{
+  const raw = readJson(NAMES_FILE, null);
+  if (raw && typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw)) engagementNames.set(k, v);
+  }
+}
 
 function saveEngagementName(runId, name) {
   if (!runId || !name) return;
   engagementNames.set(runId, name);
   fsp.mkdir(path.dirname(NAMES_FILE), { recursive: true })
-    .then(() => fsp.writeFile(NAMES_FILE, JSON.stringify(Object.fromEntries(engagementNames), null, 2)))
+    .then(() => atomicWriteSync(NAMES_FILE, JSON.stringify(Object.fromEntries(engagementNames), null, 2)))
     .catch(() => {});
 }
 // Per-job persistence: the web server's job state (phase, findings, feed, and
@@ -262,16 +315,14 @@ const CONFIG_DIR = path.join(ROOT, '.neurosploit');
 function configFile(name) { return path.join(CONFIG_DIR, `${name}.json`); }
 async function ensureConfigDir() { await fsp.mkdir(CONFIG_DIR, { recursive: true }); }
 async function readConfig(name) {
-  try { return JSON.parse(await fsp.readFile(configFile(name), 'utf8')); }
-  catch { return []; }
+  return readJson(configFile(name), []);
 }
 async function readConfigObj(name) {
-  try { return JSON.parse(await fsp.readFile(configFile(name), 'utf8')); }
-  catch { return {}; }
+  return readJson(configFile(name), {});
 }
 async function writeConfig(name, data) {
   await ensureConfigDir();
-  await fsp.writeFile(configFile(name), JSON.stringify(data, null, 2));
+  atomicWriteSync(configFile(name), JSON.stringify(data, null, 2));
 }
 
 // run-id -> project-id. The launch chooses the project, but the run id is only
@@ -288,18 +339,20 @@ function assignRunProject(runId, projectId) {
   if (!runId) return;
   if (projectId) runProjects.set(runId, projectId);
   else runProjects.delete(runId);
-  fsp.mkdir(path.dirname(RUN_PROJECTS_FILE), { recursive: true })
-    .then(() => fsp.writeFile(RUN_PROJECTS_FILE, JSON.stringify(Object.fromEntries(runProjects), null, 2)))
-    .catch(() => {});
+  withConfigLock('run-projects', async () => {
+    await fsp.mkdir(path.dirname(RUN_PROJECTS_FILE), { recursive: true });
+    atomicWriteSync(RUN_PROJECTS_FILE, JSON.stringify(Object.fromEntries(runProjects), null, 2));
+  }).catch(() => {});
   if (!projectId) return;
-  readConfig('projects').then((projects) => {
+  withConfigLock('projects', async () => {
+    const projects = await readConfig('projects');
     const i = projects.findIndex((p) => p.id === projectId);
     if (i < 0) return;
     if (!Array.isArray(projects[i].runIds)) projects[i].runIds = [];
     if (projects[i].runIds.includes(runId)) return;
     projects[i].runIds.push(runId);
     projects[i].updatedAt = new Date().toISOString();
-    return writeConfig('projects', projects);
+    await writeConfig('projects', projects);
   }).catch(() => {});
 }
 
@@ -316,10 +369,13 @@ function persistJob(job) {
       feedTail: job.feed.slice(-300),      // enough to repaint the live log
       savedAt: Date.now(),
     };
-    fs.writeFileSync(jobFile(job.id), JSON.stringify(rec));
+    atomicWriteSync(jobFile(job.id), JSON.stringify(rec));
   } catch { /* best-effort — persistence never breaks a run */ }
 }
-function deleteJobFile(id) { try { fs.unlinkSync(jobFile(id)); } catch { /* gone already */ } }
+function deleteJobFile(id) {
+  try { fs.unlinkSync(jobFile(id)); } catch { /* gone already */ }
+  try { fs.unlinkSync(`${jobFile(id)}.bak`); } catch { /* no backup */ }
+}
 
 // A project's targets may arrive as a comma/newline separated string or an
 // array. Normalize to a trimmed, de-duplicated array so matching a run against
@@ -682,8 +738,14 @@ const PROVIDERS = [
     models: ['anthropic/claude-opus-5-5', 'anthropic/claude-opus-4-8', 'z-ai/glm-5.3', 'qwen/qwen3.8-max', 'deepseek/deepseek-v4.1-flash-1017', 'deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4-pro', 'meta-llama/llama-3.3-70b-instruct'] },
   { key: 'orcarouter', label: 'OrcaRouter', kind: 'api', envKey: 'ORCAROUTER_API_KEY',
     models: ['orcarouter/auto', 'orcarouter/free', 'orcarouter/fusion', 'deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4-pro', 'deepseek/deepseek-chat'] },
+  { key: 'aimlapi', label: 'AI/ML API', kind: 'api', envKey: 'AIMLAPI_API_KEY',
+    models: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'openai/gpt-5.6-sol', 'google/gemini-3.8-flash', 'x-ai/grok-4-7', 'zhipu/glm-5.3', 'alibaba/qwen3.8-max', 'moonshot/kimi-k3-1-pro', 'deepseek/deepseek-v4-pro', 'deepseek/deepseek-v4.1-flash'] },
+  { key: 'bf16', label: 'bf16.ai', kind: 'api', envKey: 'BF16_API_KEY',
+    models: ['bf16/auto', 'bf16/auto:coding', 'deepseek/deepseek-v4.1-flash-uncensored', 'deepseek/deepseek-v4.1-flash-uncensored-fast', 'zai-org/glm-5.3-uncensored', 'zai-org/glm-5.3-flash-uncensored', 'moonshotai/kimi-k3.1-pro-uncensored', 'qwen/qwen4-35b-a3b-uncensored'] },
   { key: 'morse', label: 'Morse', kind: 'api', envKey: 'MORSE_API_KEY',
     models: ['z-ai/glm-5.3-uncensored', 'deepseek-ai/deepseek-v4.1-flash-uncensored', 'moonshotai/kimi-k3.1-pro-uncensored', 'qwen/qwen3.8-27b-uncensored', 'z-ai/glm-5.3-flash-uncensored', 'deepseek/deepseek-v4-pro'] },
+  { key: 'nodecode', label: 'Nodecode', kind: 'api', envKey: 'NODECODE_API_KEY',
+    models: ['nodecode-cyber-v1'] },
   { key: 'azure', label: 'Azure OpenAI', kind: 'api', envKey: 'AZURE_OPENAI_API_KEY',
     models: ['gpt-4o', 'gpt-4o-mini', 'gpt-5.1', 'o4-mini'] },
   { key: 'bedrock', label: 'AWS Bedrock', kind: 'api', envKey: 'AWS_ACCESS_KEY_ID',
@@ -746,6 +808,10 @@ function keyProbe(provider, key) {
     case 'together': return { url: 'https://api.together.xyz/v1/models', headers: bearer };
     case 'openrouter': return { url: 'https://openrouter.ai/api/v1/key', headers: bearer };
     case 'orcarouter': return { url: 'https://api.orcarouter.ai/v1/models', headers: bearer };
+    // AI/ML API serves /models without auth, so only /key says whether the key is valid.
+    case 'aimlapi': return { url: 'https://api.aimlapi.com/v1/key', headers: bearer };
+    case 'bf16': return { url: 'https://api.bf16.ai/v1/me', headers: bearer };
+    case 'nodecode': return { url: 'https://api.nodecode.ai/v1/models', headers: bearer };
     case 'moonshot': return { url: 'https://api.moonshot.ai/v1/models', headers: bearer };
     case 'qwen': return { url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models', headers: bearer };
     case 'nvidia_nim': return { url: 'https://integrate.api.nvidia.com/v1/models', headers: bearer };
@@ -773,6 +839,8 @@ const MODELS_BASE = {
   together: 'https://api.together.xyz/v1',
   moonshot: 'https://api.moonshot.ai/v1',
   orcarouter: 'https://api.orcarouter.ai/v1',
+  bf16: 'https://api.bf16.ai/v1',
+  nodecode: 'https://api.nodecode.ai/v1',
   litellm: 'http://localhost:4000/v1',
   ollama: 'http://localhost:11434/v1',
   llamacpp: 'http://localhost:8080/v1',
@@ -785,6 +853,10 @@ function catalogEndpoint(provider, key) {
   }
   if (provider === 'openrouter') {
     return { url: 'https://openrouter.ai/api/v1/models', headers: key ? { Authorization: `Bearer ${key}` } : {} };
+  }
+  if (provider === 'aimlapi') {
+    // Public catalog: no key sent. It lists every modality, so keep chat models only.
+    return { url: 'https://api.aimlapi.com/v1/models', headers: {}, chatType: 'openai/chat-completions' };
   }
   const base = (baseUrls.get(provider) || MODELS_BASE[provider] || '').replace(/\/$/, '');
   if (!base) return null;
@@ -812,8 +884,9 @@ async function providerModels(provider) {
       return { models: c.models, source: 'cache' };
     }
   } catch { /* miss */ }
-  const key = provider === 'openrouter' ? '' : (apiKeys.get(provider) || process.env[prov.envKey] || '');
-  if (!key && !LOCAL_PROVIDERS.has(provider) && provider !== 'openrouter') {
+  const publicCatalog = provider === 'openrouter' || provider === 'aimlapi';
+  const key = publicCatalog ? '' : (apiKeys.get(provider) || process.env[prov.envKey] || '');
+  if (!key && !LOCAL_PROVIDERS.has(provider) && !publicCatalog) {
     return { models: prov.models, source: 'catalog' };
   }
   const ep = catalogEndpoint(provider, key);
@@ -821,7 +894,10 @@ async function providerModels(provider) {
   try {
     const r = await fetch(ep.url, { headers: { accept: 'application/json', ...ep.headers }, signal: AbortSignal.timeout(15000) });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const models = parseModelCatalog(await r.json());
+    const body = await r.json();
+    const models = parseModelCatalog(ep.chatType && Array.isArray(body?.data)
+      ? { data: body.data.filter((m) => m?.type === ep.chatType) }
+      : body);
     if (!models.length) throw new Error('empty catalog');
     try { fs.mkdirSync(CONFIG_DIR, { recursive: true }); fs.writeFileSync(cacheFile, JSON.stringify({ ts: Date.now(), models }, null, 2)); } catch { /* best effort */ }
     return { models, source: provider };
@@ -1365,7 +1441,7 @@ let contState = { repos: {}, seen: {}, events: [] };
 let contRunning = 0;
 const contQueue = [];
 async function contLoad() { try { const c = await readConfigObj('continuous'); contState = { repos: c.repos || {}, seen: c.seen || {}, events: c.events || [] }; } catch { /* first run */ } }
-async function contSave() { contState.events = contState.events.slice(0, 200); await writeConfig('continuous', contState); }
+async function contSave() { contState.events = contState.events.slice(0, 200); await withConfigLock('continuous', () => writeConfig('continuous', contState)); }
 contLoad();
 
 async function contToken() {
@@ -1476,7 +1552,7 @@ async function contScan(repo, { baseline = false, force = false } = {}) {
 }
 
 // Scheduler: each enabled repository at its own interval (minimum 2 minutes).
-setInterval(async () => {
+async function contPoll() {
   if (!Object.values(contState.repos).some((c) => c.enabled)) return;
   let repos = [];
   try { repos = await readConfig('repos'); } catch { return; }
@@ -1486,7 +1562,7 @@ setInterval(async () => {
     const every = Math.max(120, Number(c.interval) || 600) * 1000;
     if (Date.now() - (c.lastScan || 0) >= every) await contScan(r).catch(() => {});
   }
-}, 60000);
+}
 
 // ---------------------------------------------------------------------------
 // Source excerpts for white-box findings — the real file around the line the
@@ -1630,6 +1706,50 @@ function looksLikeSourcePath(t) {
   return /^(opt|home|var|usr|srv|root|tmp|mnt|app|sites|workspace|projects|code|src|repos?)[_/]/i.test(s);
 }
 
+const RUN_HEARTBEAT_MS = 90_000;
+// A persisted job that was interrupted by a restart deliberately keeps done=false
+// so POST /api/exploit/:id/resume can reuse the same job object. It is NOT live.
+// Every state surface (sidebar, detail, stats, SSE snapshot) must use the same
+// liveness test or the UI says "running" in one place and "interrupted" in
+// another.
+function jobIsLive(job) {
+  return !!job && !job.done && !job.interrupted;
+}
+function runHasFreshHeartbeat(dir) {
+  try {
+    if ((Date.now() - fs.statSync(path.join(dir, 'audit.jsonl')).mtimeMs) < RUN_HEARTBEAT_MS) return true;
+  } catch { /* fall through to dir mtime */ }
+  try {
+    return (Date.now() - fs.statSync(dir).mtimeMs) < RUN_HEARTBEAT_MS;
+  } catch { return false; }
+}
+function jobLiveness() {
+  const live = new Set();
+  const interrupted = new Set();
+  const tracked = new Map();
+  for (const j of jobs.values()) {
+    if (!j.runId) continue;
+    tracked.set(j.runId, j);
+    if (jobIsLive(j)) live.add(j.runId);
+    else if (j.interrupted) interrupted.add(j.runId);
+  }
+  return { live, interrupted, tracked };
+}
+function effectiveRunState(id, dir, rawState, liveness) {
+  const state = rawState || 'unknown';
+  if (liveness.live.has(id)) return 'running';
+  if (liveness.interrupted.has(id)) return 'interrupted';
+  if (state === 'running') {
+    // A job this server already knows to be finished/interrupted is never
+    // resurrected by a fresh file mtime. A CLI-launched run (not owned by a
+    // console job) stays live while its run directory has a recent heartbeat.
+    const owner = liveness.tracked.get(id);
+    if (owner) return owner.done ? owner.lifecycleState() : 'interrupted';
+    return runHasFreshHeartbeat(dir) ? 'running' : 'interrupted';
+  }
+  return state;
+}
+
 async function listRuns() {
   const modes = runModes();
   let ids = [];
@@ -1638,13 +1758,11 @@ async function listRuns() {
   } catch {
     return [];
   }
-  // Which run ids are actually driven by a LIVE job right now. A run whose
-  // status.json still says "running" but has no live job is stale (the process
-  // died / the server restarted) — show it as interrupted, not running, so the
-  // sidebar's Running group reflects reality.
-  const liveRunIds = new Set(
-    [...jobs.values()].filter((j) => !j.done && j.runId).map((j) => j.runId)
-  );
+  const liveness = jobLiveness();
+  const liveJobs = new Map();
+  for (const j of jobs.values()) {
+    if (j.runId && jobIsLive(j)) liveJobs.set(j.runId, j);
+  }
   const runs = await Promise.all(ids.map(async (id) => {
     const dir = path.join(RUNS_DIR, id);
     const [meta, status, findings] = await Promise.all([
@@ -1656,34 +1774,23 @@ async function listRuns() {
     const ts = tsMatch ? Number(tsMatch[1]) : 0;
     const sevCount = {};
     for (const f of findings) sevCount[f.severity] = (sevCount[f.severity] || 0) + 1;
-    let state = status.state || 'unknown';
-    if (state === 'running' && !liveRunIds.has(id)) {
-      // A CLI-launched run (not owned by a console job) is still LIVE if the run
-      // directory shows a recent heartbeat — audit.jsonl is appended throughout
-      // the run. This keeps direct `neurosploit` CLI runs in sync with the UI
-      // instead of falsely showing them as interrupted.
-      let fresh = false;
-      try {
-        fresh = (Date.now() - fs.statSync(path.join(dir, 'audit.jsonl')).mtimeMs) < 90_000;
-      } catch {
-        try { fresh = (Date.now() - fs.statSync(dir).mtimeMs) < 90_000; } catch {}
-      }
-      if (!fresh) state = 'interrupted';
-    }
+    const state = effectiveRunState(id, dir, status.state, liveness);
+    const owner = liveJobs.get(id);
     // The target is often absent from status/meta for CLI runs; fall back to
     // the id slug, and use that same effective target for the mode heuristic.
     const target = status.target || meta.target || id.replace(/^ns-\d+-/, '');
     return {
       id,
+      ...(owner ? { jobId: owner.id } : {}),
       ts,
-      name: engagementNames.get(id) || '',
+      name: engagementNames.get(id) || owner?.name || '',
       target,
       projectId: runProjects.get(id) || null,
       state,
       // Persisted launch mode when known; otherwise a source-path target ("/opt/app")
       // is a whitebox run, anything else is treated as blackbox.
       mode: modes.get(id) || (looksLikeSourcePath(target) ? 'whitebox' : 'run'),
-      findings: findings.length,
+      findings: Math.max(findings.length, owner && jobIsLive(owner) ? (owner.findings || []).length : 0),
       severities: sevCount,
       hasReport: fs.existsSync(path.join(dir, 'report.html')) || fs.existsSync(path.join(dir, 'report.pdf')),
       engagement: status.engagement || null,
@@ -1694,7 +1801,7 @@ async function listRuns() {
   // engagement shows in the sidebar the moment it starts, not minutes later.
   const onDisk = new Set(ids);
   for (const j of jobs.values()) {
-    if (j.done) continue;
+    if (!jobIsLive(j)) continue;
     if (j.runId && onDisk.has(j.runId)) continue; // already covered above
     const sevCount = {};
     for (const f of j.findings || []) sevCount[f.severity] = (sevCount[f.severity] || 0) + 1;
@@ -1731,6 +1838,7 @@ async function stats() {
   }
   const runs = [];
   const findings = [];
+  const liveness = jobLiveness();
   await Promise.all(ids.map(async (id) => {
     const dir = path.join(RUNS_DIR, id);
     const [status, fs_] = await Promise.all([
@@ -1746,7 +1854,7 @@ async function stats() {
       ts,
       name: engagementNames.get(id) || '',
       target,
-      state: status.state || 'unknown',
+      state: effectiveRunState(id, dir, status.state, liveness),
       agentsRan: status.agents_ran || 0,
       findings: fs_.length,
     });
@@ -1794,10 +1902,7 @@ async function runDetail(id) {
     flows: exists('flows.jsonl'),
     deliverables: await listTree(path.join(dir, 'deliverables'), 'deliverables'),
   };
-  if (status.state === 'running') {
-    const liveRunIds = new Set([...jobs.values()].filter((j) => !j.done && j.runId).map((j) => j.runId));
-    if (!liveRunIds.has(id)) status.state = 'interrupted';
-  }
+  status.state = effectiveRunState(id, dir, status.state, jobLiveness());
   let launch = null;
   const liveJob = [...jobs.values()].find((j) => j.runId === id);
   if (liveJob?.launch) launch = liveJob.launch;
@@ -1805,6 +1910,7 @@ async function runDetail(id) {
     try {
       const jfiles = await fsp.readdir(JOBS_DIR);
       for (const jf of jfiles) {
+        if (!jf.endsWith('.json')) continue;
         const rec = JSON.parse(await fsp.readFile(path.join(JOBS_DIR, jf), 'utf8'));
         if (rec.runId === id && rec.launch) { launch = rec.launch; break; }
       }
@@ -2168,15 +2274,29 @@ class Job extends EventEmitter {
     this.agents = 0;
     this.agentsDone = 0;
     this.done = false;
+    this.doneAt = null;
+    this.dupKey = ''; // mode + target — duplicate-launch detection
     this.exitCode = null;
     this.reportUrl = null;
     this.startedAt = Date.now();
     this.child = null;
+    this.interrupted = false;
+    this.resumable = false;
+    this._syncKey = null;
+  }
+  lifecycleState() {
+    if (this.interrupted) return 'interrupted';
+    if (!this.done) return 'running';
+    if (this.phase === 'stopped' || this.phase === 'stopping') return 'stopped';
+    if (this.phase === 'paused (quota)' || this.phase === 'paused (auth)') return this.phase;
+    if (this.exitCode != null && this.exitCode !== 0) return 'failed';
+    return 'complete';
   }
   push(evt) {
     this.feed.push(evt);
     if (this.feed.length > 2000) this.feed.shift();
     this.emit('event', evt);
+    if (evt.type === 'done') this.doneAt = this.doneAt || Date.now();
     // Persist on state-moving events (a finding, a phase marker, completion),
     // throttled so a chatty log stream doesn't hammer the disk.
     if (evt.type === 'finding' || evt.type === 'done') this._persistSoon(0);
@@ -2202,6 +2322,7 @@ class Job extends EventEmitter {
       agentsDone: this.agentsDone,
       done: this.done,
       exitCode: this.exitCode,
+      state: this.lifecycleState(),
       reportUrl: this.reportUrl,
       startedAt: this.startedAt,
       interrupted: !!this.interrupted,
@@ -2256,7 +2377,11 @@ function ingestLine(job, rawLine) {
     // A REPL-backed job's child process doesn't exit when the engagement
     // finishes (the session stays open for /report, /continue, another
     // /run, ...) — so 'done' has to come from content, not process exit.
-    if (job.repl && !job.done) { job.done = true; job.push({ type: 'done', exitCode: 0 }); }
+    if (job.repl && !job.done) {
+      job.done = true;
+      job.exitCode = job.exitCode ?? 0;
+      job.push({ type: 'done', ...job.snapshot() });
+    }
   }
 
   if (/candidate\(s\)/.test(lown) && /^(exploit|test|analyze|review)\b/.test(lown)) job.agentsDone += 1;
@@ -2376,6 +2501,18 @@ function ingestLine(job, rawLine) {
     const nm = failed[1];
     job.agentStatus[nm] = { ...(job.agentStatus[nm] || {}), status: 'failed' };
     job.push({ type: 'agent', name: nm, status: 'failed' });
+  }
+
+  // Keep SSE clients in step with the lifecycle, not only the log stream. The
+  // phase, agent counters and runId are rendered from snapshot/done events; if
+  // we wait for the child to exit, a live view stays frozen at "starting" and
+  // the sidebar/live-extras never learn the runId.
+  if (!job.done) {
+    const syncKey = [job.phase, job.agents, job.agentsDone, job.runId || '', job.reportUrl || ''].join('|');
+    if (job._syncKey !== syncKey) {
+      job._syncKey = syncKey;
+      job.push({ type: 'snapshot', ...job.snapshot() });
+    }
   }
 }
 
@@ -2597,7 +2734,10 @@ function buildArgs(body) {
   if (body.environment) args.push(sessionScoped ? '--session-environment' : '--environment', body.environment);
   if (body.policyProfile) args.push(sessionScoped ? '--session-policy' : '--policy', body.policyProfile);
   for (const a of body.agents || []) args.push('--only', a);
-  if (runOnly && body.reactive) args.push('--reactive');
+  if (mode === 'run' && body.reactive !== false) args.push('--reactive');
+  if (mode === 'run' && body.workerTools !== false) args.push('--worker-tools');
+  if (body.checkpoints) args.push('--checkpoints', String(body.checkpoints));
+  else args.push('--checkpoints', 'record');
   if (runOnly && body.mcpProfile) args.push('--mcp-profile', body.mcpProfile);
   args.push('--agent-tools');
   if (runOnly && body.autonomy && body.autonomy !== 'standard') args.push('--autonomy', body.autonomy);
@@ -2630,6 +2770,7 @@ async function startJob(body) {
   const job = new Job(id, BIN, args, jobTarget, body.name || '');
   job.pinnedAgents = body.agents || [];
   job.projectId = body.projectId || null;
+  job.dupKey = `${body.mode || 'run'} ${body.target || body.repo || body.artifactPath || ''}`;
   jobs.set(id, job);
 
   const cloudEnv = cloudProv ? await cloudEnvOverrides(cloudProv) : {};
@@ -2654,7 +2795,7 @@ async function startJob(body) {
     job.exitCode = code;
     job.phase = job.phase === 'paused (quota)' || job.phase === 'paused (auth)' ? job.phase : 'complete';
     job.push({ type: 'snapshot', ...job.snapshot() });
-    job.push({ type: 'done', exitCode: code });
+    job.push({ type: 'done', ...job.snapshot(), exitCode: code });
     if (job.runId) {
       const status = code === 0 ? 'completed' : 'failed';
       const agents = job.agentStatus ? Object.keys(job.agentStatus) : [];
@@ -2663,9 +2804,13 @@ async function startJob(body) {
     }
   });
   child.on('error', (err) => {
+    if (job.done) return;
     job.done = true;
+    job.exitCode = -1;
+    job.phase = 'failed';
     job.push({ type: 'log', line: `[web] failed to start neurosploit: ${err.message}` });
-    job.push({ type: 'done', exitCode: -1 });
+    job.push({ type: 'snapshot', ...job.snapshot() });
+    job.push({ type: 'done', ...job.snapshot(), exitCode: -1 });
   });
   return job;
 }
@@ -2810,6 +2955,7 @@ async function startJobViaRepl(body) {
   const job = new Job(id, BIN, auth, body.repo || body.target || '', body.name || '');
   job.pinnedAgents = body.agents || [];
   job.projectId = body.projectId || null;
+  job.dupKey = `${body.mode || 'run'} ${body.target || body.repo || ''}`;
   job.repl = true;
   // Non-secret params needed to relaunch this job after a restart. No API keys,
   // no creds-file contents — only what rebuilds the engagement shape so a
@@ -2845,14 +2991,23 @@ async function startJobViaRepl(body) {
   child.on('close', async (code) => {
     if (buf.trim()) ingestLine(job, buf);
     await reloadFinalFindings(job);
-    job.push({ type: 'snapshot', ...job.snapshot() });
-    if (!job.done) { job.done = true; job.push({ type: 'done', exitCode: code }); }
+    const alreadyDone = job.done;
     job.exitCode = code;
+    if (!alreadyDone) {
+      job.done = true;
+      if (!job.phase || job.phase === 'starting') job.phase = code === 0 ? 'complete' : 'failed';
+    }
+    job.push({ type: 'snapshot', ...job.snapshot() });
+    if (!alreadyDone) job.push({ type: 'done', ...job.snapshot(), exitCode: code });
   });
   child.on('error', (err) => {
+    if (job.done) return;
     job.done = true;
+    job.exitCode = -1;
+    job.phase = 'failed';
     job.push({ type: 'log', line: `[web] failed to start neurosploit: ${err.message}` });
-    job.push({ type: 'done', exitCode: -1 });
+    job.push({ type: 'snapshot', ...job.snapshot() });
+    job.push({ type: 'done', ...job.snapshot(), exitCode: -1 });
   });
   for (const line of script) child.stdin.write(line + '\n');
   return job;
@@ -2893,14 +3048,23 @@ function relaunchJobViaRepl(job) {
   child.on('close', async (code) => {
     if (buf.trim()) ingestLine(job, buf);
     await reloadFinalFindings(job);
-    job.push({ type: 'snapshot', ...job.snapshot() });
-    if (!job.done) { job.done = true; job.push({ type: 'done', exitCode: code }); }
+    const alreadyDone = job.done;
     job.exitCode = code;
+    if (!alreadyDone) {
+      job.done = true;
+      if (!job.phase || job.phase === 'starting' || job.phase === 'resuming') job.phase = code === 0 ? 'complete' : 'failed';
+    }
+    job.push({ type: 'snapshot', ...job.snapshot() });
+    if (!alreadyDone) job.push({ type: 'done', ...job.snapshot(), exitCode: code });
   });
   child.on('error', (err) => {
+    if (job.done) return;
     job.done = true;
+    job.exitCode = -1;
+    job.phase = 'failed';
     job.push({ type: 'log', line: `[web] failed to resume neurosploit: ${err.message}` });
-    job.push({ type: 'done', exitCode: -1 });
+    job.push({ type: 'snapshot', ...job.snapshot() });
+    job.push({ type: 'done', ...job.snapshot(), exitCode: -1 });
   });
   // Re-apply the engagement shape, then continue. Over a pipe the REPL also
   // auto-continues on its own; a second /continue while working is a harmless
@@ -2933,13 +3097,16 @@ function loadPersistedJobs() {
     job.agents = rec.agents || 0;
     job.agentsDone = rec.agentsDone || 0;
     job.reportUrl = rec.reportUrl || null;
+    job.exitCode = rec.exitCode ?? null;
     job.startedAt = rec.startedAt || Date.now();
     job.repl = !!rec.interactive;
     job.launch = rec.launch || null;
+    if (rec.launch) job.dupKey = `${rec.launch.mode || 'run'} ${rec.launch.target || rec.launch.repo || ''}`;
     job.feed = rec.feedTail || [];
     job.child = null;
     if (rec.done) {
       job.done = true;
+      job.doneAt = rec.savedAt || rec.startedAt || Date.now();
       job.phase = rec.phase || 'complete';
     } else {
       // The server died while this was live. It can't still be running.
@@ -2971,10 +3138,12 @@ class ReplSession extends EventEmitter {
     this.id = id;
     this.child = child;
     this.done = false;
+    this.lastActive = Date.now();
     this.buffer = [];
     this.bytes = 0;
   }
   push(chunk) {
+    this.lastActive = Date.now();
     this.buffer.push(chunk);
     this.bytes += chunk.length;
     // Bound the replay buffer by size, not chunk count: one chunk can be a
@@ -3158,10 +3327,16 @@ function detectKeyViaCli({ key, provider, baseUrl, probeAll }) {
   });
 }
 
-function readBody(req) {
+function readBody(req, max = 5_000_000) {
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 5_000_000) req.destroy(); });
+    req.on('data', (c) => {
+      data += c;
+      if (data.length > max) {
+        reject(Object.assign(new Error('request body too large'), { status: 413 }));
+        req.destroy();
+      }
+    });
     req.on('end', () => {
       if (!data) return resolve({});
       try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
@@ -3170,17 +3345,30 @@ function readBody(req) {
   });
 }
 
-function sseInit(res) {
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no',
+function sseInit(req, res) {
+  const open = () => {
+    if (res.destroyed) return false;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(':ok\n\n');
+    return true;
+  };
+  const auth = req.authUser;
+  if (!auth) return open(); // Only the local dev opt-out reaches here without a session.
+  return withAuthUsers((users) => {
+    // Open and track the stream under the same lock as rotation/revocation.
+    if (res.destroyed) return false;
+    if (!findSessionUser(users, auth)) { denyAuth(res); return false; }
+    trackAuthStream(auth, res);
+    return open();
   });
-  res.write(':ok\n\n');
 }
 function sseSend(res, event, data) {
-  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
 const MIME = {
@@ -3196,125 +3384,286 @@ const MIME = {
 
 // ---------------------------------------------------------------------------
 // Authentication layer — JWT + scrypt, zero external deps.
-// When NS_JWT_SECRET is set, every /api/* request (except /api/auth/*) must
-// carry a valid Bearer token. When unset, auth is disabled (local dev mode).
+// A missing signing key disables login, not the API gate.
 // ---------------------------------------------------------------------------
-const AUTH_ENABLED = !!process.env.NS_JWT_SECRET;
-const JWT_SECRET = process.env.NS_JWT_SECRET || 'dev-insecure-do-not-use';
-const JWT_EXPIRY_HOURS = 24;
+const JWT_SECRET = process.env.NS_JWT_SECRET?.trim() ? process.env.NS_JWT_SECRET : null;
+const JWT_MAX_AGE = 24 * 3600;
+const JWT_HEADER = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
 const AUTH_FILE = path.join(CONFIG_DIR, 'auth-users.json');
-const AUTH_RATE = new Map(); // ip -> { count, resetAt }
+const PASSWORD_HASH = /^[a-f0-9]{32}:[a-f0-9]{128}$/;
+const AUTH_USERNAME = /^[a-zA-Z0-9_.-]{3,64}$/;
+const DUMMY_PASSWORD_HASH = `${crypto.randomBytes(16).toString('hex')}:${crypto.randomBytes(64).toString('hex')}`;
+const AUTH_RATE = new Map();
 const AUTH_RATE_MAX = 10;
 const AUTH_RATE_WINDOW = 60_000;
+let authRateReset = 0;
+let authWrites = Promise.resolve();
+const authStreams = new Map();
 
+const scrypt = require('node:util').promisify(crypto.scrypt);
 async function hashPassword(plain) {
-  return new Promise((resolve, reject) => {
-    const salt = crypto.randomBytes(16);
-    crypto.scrypt(plain, salt, 64, (err, dk) => {
-      if (err) return reject(err);
-      resolve(salt.toString('hex') + ':' + dk.toString('hex'));
-    });
-  });
+  const salt = crypto.randomBytes(16);
+  const dk = await scrypt(plain, salt, 64);
+  return `${salt.toString('hex')}:${dk.toString('hex')}`;
 }
 async function verifyPassword(plain, stored) {
   const [saltHex, dkHex] = stored.split(':');
-  const salt = Buffer.from(saltHex, 'hex');
-  return new Promise((resolve, reject) => {
-    crypto.scrypt(plain, salt, 64, (err, dk) => {
-      if (err) return reject(err);
-      resolve(crypto.timingSafeEqual(dk, Buffer.from(dkHex, 'hex')));
-    });
-  });
+  const dk = await scrypt(plain, Buffer.from(saltHex, 'hex'), 64);
+  return crypto.timingSafeEqual(dk, Buffer.from(dkHex, 'hex'));
 }
-function jwtSign(payload) {
-  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
-  const body = Buffer.from(JSON.stringify({ ...payload, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + JWT_EXPIRY_HOURS * 3600 })).toString('base64url');
-  const sig = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest('base64url');
-  return `${header}.${body}.${sig}`;
+function jwtSign(user) {
+  const iat = Math.floor(Date.now() / 1000);
+  const { username, role, sessionVersion } = user;
+  const claims = { username, role, sessionVersion, jti: crypto.randomUUID(), iat, exp: iat + JWT_MAX_AGE };
+  const body = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  const sig = crypto.createHmac('sha256', JWT_SECRET).update(`${JWT_HEADER}.${body}`).digest('base64url');
+  return `${JWT_HEADER}.${body}.${sig}`;
 }
 function jwtVerify(token) {
+  if (!token || !JWT_SECRET) return null;
   const parts = token.split('.');
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3 || parts[0] !== JWT_HEADER) return null;
   const sig = crypto.createHmac('sha256', JWT_SECRET).update(`${parts[0]}.${parts[1]}`).digest('base64url');
-  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(parts[2]))) return null;
+  const supplied = Buffer.from(parts[2]);
+  if (supplied.length !== sig.length || !crypto.timingSafeEqual(Buffer.from(sig), supplied)) return null;
   try {
     const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
-    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) return null;
+    if (!Number.isSafeInteger(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000) ||
+        typeof payload.username !== 'string' || typeof payload.sessionVersion !== 'string' || !payload.sessionVersion) return null;
     return payload;
   } catch { return null; }
 }
+function authStoreError() {
+  return Object.assign(new Error('console account store is unavailable'), { status: 503 });
+}
 async function loadAuthUsers() {
-  try { return JSON.parse(await fsp.readFile(AUTH_FILE, 'utf8')); }
-  catch { return []; }
+  try {
+    const users = JSON.parse(await fsp.readFile(AUTH_FILE, 'utf8'));
+    if (!Array.isArray(users) || users.some(u => !u || typeof u.username !== 'string' ||
+        typeof u.password !== 'string' || !PASSWORD_HASH.test(u.password) || !['admin', 'operator', 'viewer'].includes(u.role) ||
+        (u.sessionVersion !== undefined && (typeof u.sessionVersion !== 'string' || !u.sessionVersion)))) throw authStoreError();
+    return users;
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw authStoreError();
+  }
 }
 async function saveAuthUsers(users) {
-  await ensureConfigDir();
-  await fsp.writeFile(AUTH_FILE, JSON.stringify(users, null, 2));
+  const tmp = `${AUTH_FILE}.${crypto.randomUUID()}.tmp`;
+  try {
+    await fsp.mkdir(CONFIG_DIR, { recursive: true, mode: 0o700 });
+    await fsp.writeFile(tmp, JSON.stringify(users, null, 2), { mode: 0o600, flag: 'wx' });
+    await fsp.rename(tmp, AUTH_FILE);
+  } catch {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw authStoreError();
+  }
 }
-async function ensureDefaultUser() {
-  // Try PostgreSQL first
-  if (pgPool) {
-    const res = await pgQuery('SELECT count(*) as c FROM users');
-    if (res && parseInt(res.rows[0].c) > 0) return;
+function withAuthUsers(fn) {
+  // Serialize account writes so a concurrent login cannot undo revocation.
+  const result = authWrites.then(async () => fn(await loadAuthUsers()));
+  authWrites = result.catch(() => {});
+  return result;
+}
+function validPassword(password, minimum = 1) {
+  return typeof password === 'string' && password.length >= minimum && password.length <= 1024;
+}
+function ensureDefaultUser() {
+  // Bootstrap the same account store that login uses, even when PG is enabled.
+  return withAuthUsers(async (users) => {
+    if (users.length) return;
     const username = process.env.NS_DEFAULT_USER || 'neurosploit';
-    const plainPass = process.env.NS_DEFAULT_PASSWORD || crypto.randomBytes(12).toString('base64url');
-    const hashed = await hashPassword(plainPass);
-    await pgQuery(
-      'INSERT INTO users (username, password, role) VALUES ($1, $2, $3) ON CONFLICT (username) DO NOTHING',
-      [username, hashed, 'admin']
-    );
-    if (!process.env.NS_DEFAULT_PASSWORD) {
-      console.log(`\n  Default credentials → ${username} / ${plainPass}\n  Change after first login.\n`);
+    const password = process.env.NS_DEFAULT_PASSWORD;
+    if (!AUTH_USERNAME.test(username) || !validPassword(password, 8)) {
+      console.log('  WARNING: no console administrator; configure NS_DEFAULT_PASSWORD and optionally NS_DEFAULT_USER before starting');
+      return;
     }
-    return;
-  }
-  // File fallback
-  const users = await loadAuthUsers();
-  if (users.length > 0) return;
-  const username = process.env.NS_DEFAULT_USER || 'neurosploit';
-  const plainPass = process.env.NS_DEFAULT_PASSWORD || crypto.randomBytes(12).toString('base64url');
-  const hashed = await hashPassword(plainPass);
-  users.push({ username, password: hashed, role: 'admin', firstLogin: true, createdAt: new Date().toISOString() });
-  await saveAuthUsers(users);
-  if (!process.env.NS_DEFAULT_PASSWORD) {
-    console.log(`\n  Default credentials → ${username} / ${plainPass}\n  Change after first login.\n`);
-  }
+    users.push({ username, password: await hashPassword(password), role: 'admin', firstLogin: true,
+      sessionVersion: crypto.randomUUID(), createdAt: new Date().toISOString() });
+    await saveAuthUsers(users);
+  });
 }
-function authRateCheck(ip) {
+function reserveLoginAttempt(ip) {
   const now = Date.now();
+  if (now >= authRateReset) {
+    AUTH_RATE.clear();
+    authRateReset = now + AUTH_RATE_WINDOW;
+  }
   let entry = AUTH_RATE.get(ip);
-  if (!entry || now > entry.resetAt) { entry = { count: 0, resetAt: now + AUTH_RATE_WINDOW }; AUTH_RATE.set(ip, entry); }
-  entry.count++;
-  return entry.count <= AUTH_RATE_MAX;
+  if (!entry) {
+    if (AUTH_RATE.size >= 4096) return null;
+    entry = { attempts: 0, failures: 0 };
+    AUTH_RATE.set(ip, entry);
+  }
+  return ++entry.attempts <= AUTH_RATE_MAX ? entry : null;
 }
 function extractToken(req) {
   const auth = req.headers.authorization || '';
-  if (auth.startsWith('Bearer ')) return auth.slice(7);
+  if (/^Bearer /i.test(auth)) return auth.slice(7);
   const cookie = req.headers.cookie || '';
   const m = cookie.match(/(?:^|;\s*)ns_token=([^;]+)/);
   return m ? m[1] : null;
 }
-function requireAuth(req, res) {
-  if (!AUTH_ENABLED) return { username: 'operator', role: 'admin' };
-  const token = extractToken(req);
-  if (!token) { sendJson(res, 401, { error: 'authentication required' }); return null; }
-  const payload = jwtVerify(token);
-  if (!payload) { sendJson(res, 401, { error: 'invalid or expired token' }); return null; }
-  return payload;
+function findSessionUser(users, auth) {
+  if (auth.exp <= Math.floor(Date.now() / 1000)) return null;
+  return users.find(u => u.username === auth.username && u.sessionVersion === auth.sessionVersion);
+}
+async function getSession(req) {
+  const payload = jwtVerify(extractToken(req));
+  if (!payload) return null;
+  const user = findSessionUser(await loadAuthUsers(), payload);
+  if (!user) return null;
+  return { username: user.username, role: user.role, sessionVersion: user.sessionVersion, exp: payload.exp };
+}
+function denyAuth(res) {
+  return sendJson(res, 401, { error: 'valid console session required' });
+}
+function devAuthBypass(req, webAuth) {
+  return webAuth.dev && isLoopback(req.socket.remoteAddress) &&
+    !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto'].some(h => h in req.headers);
+}
+function setAuthCookie(req, res, token, maxAge) {
+  const secure = req.socket.encrypted || (process.env.NEUROSPLOIT_WEB_TRUST_LOOPBACK_PROXY === '1' &&
+    isLoopback(req.socket.remoteAddress) && req.headers['x-forwarded-proto'] === 'https');
+  res.setHeader('Set-Cookie', `ns_token=${token}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${maxAge}${secure ? '; Secure' : ''}`);
+}
+function trackAuthStream(auth, res) {
+  let streams = authStreams.get(auth.username);
+  if (!streams) authStreams.set(auth.username, streams = new Set());
+  streams.add(res);
+  const expiry = setTimeout(() => res.end(), Math.max(0, auth.exp * 1000 - Date.now()));
+  expiry.unref();
+  res.once('close', () => {
+    clearTimeout(expiry);
+    streams.delete(res);
+    if (!streams.size) authStreams.delete(auth.username);
+  });
+}
+async function invalidateSessions(user, users) {
+  user.sessionVersion = crypto.randomUUID();
+  await saveAuthUsers(users);
+  for (const res of authStreams.get(user.username) || []) res.end();
+}
+async function readAuthBody(req) {
+  if (!/^application\/json\s*(?:;|$)/i.test(req.headers['content-type'] || '')) {
+    throw Object.assign(new Error('application/json is required'), { status: 415 });
+  }
+  const body = await readBody(req).catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw Object.assign(new Error('invalid JSON object'), { status: 400 });
+  }
+  return body;
 }
 
-async function serveStatic(req, res, urlPath) {
-  let rel = urlPath === '/' ? '/index.html' : urlPath;
-  // Auth gate for the SPA. Every view has its own address now, so this has to
-  // cover any path that resolves to the app shell — gating only '/' would hand
-  // the console to an unauthenticated request for /chat.
-  const isAppShell = rel === '/index.html' || rel === '/' || !path.extname(rel);
-  if (AUTH_ENABLED && isAppShell && rel !== '/login.html') {
-    const token = extractToken(req);
-    if (!token || !jwtVerify(token)) {
-      rel = '/login.html';
-    }
+async function handleAuthRoute(req, res, p, webAuth) {
+  if (req.method === 'GET' && p === '/api/auth/status') {
+    await webAuth.ready;
+    const users = await loadAuthUsers();
+    return sendJson(res, 200, { version: VERSION, enabled: !devAuthBypass(req, webAuth), configured: !!JWT_SECRET,
+      first_login: users[0]?.firstLogin === true, no_users: users.length === 0, hasUsers: users.length > 0 });
   }
+  const ip = req.socket.remoteAddress || '';
+  if (req.method === 'POST' && p === '/api/auth/login') {
+    if (!sameOrigin(req)) return sendJson(res, 403, { error: 'cross-origin request refused' });
+    if (!JWT_SECRET) return sendJson(res, 503, { error: 'console sign-in is not configured' });
+    await webAuth.ready;
+    const { username, password } = await readAuthBody(req);
+    if (typeof username !== 'string' || !username || username.length > 256 || !validPassword(password)) {
+      return sendJson(res, 400, { error: 'valid username and password required' });
+    }
+    const attempt = reserveLoginAttempt(ip);
+    if (!attempt) {
+      res.setHeader('Retry-After', Math.max(1, Math.ceil((authRateReset - Date.now()) / 1000)));
+      return sendJson(res, 429, { error: 'too many attempts, try again later' });
+    }
+    const user = (await loadAuthUsers()).find(u => u.username === username);
+    const ok = await verifyPassword(password, user?.password || DUMMY_PASSWORD_HASH);
+    if (user && ok) {
+      const current = await withAuthUsers(async (users) => {
+        const match = users.find(u => u.username === username && u.password === user.password && u.sessionVersion === user.sessionVersion);
+        if (!match) return null; // Password or session version changed while scrypt ran.
+        match.sessionVersion ||= crypto.randomUUID(); // Upgrade existing password accounts on login.
+        match.lastLogin = new Date().toISOString();
+        await saveAuthUsers(users);
+        return match;
+      });
+      if (current) {
+        const token = jwtSign(current);
+        setAuthCookie(req, res, token, JWT_MAX_AGE);
+        return sendJson(res, 200, { token, username: current.username, role: current.role, firstLogin: !!current.firstLogin });
+      }
+    }
+    if (++attempt.failures > 5) await new Promise(resolve => setTimeout(resolve, 250 + crypto.randomInt(50)));
+    return sendJson(res, 401, { error: 'invalid credentials' });
+  }
+  // The dev opt-out never grants an identity or access to account management.
+  const auth = await getSession(req);
+  if (!auth) return denyAuth(res);
+  if (req.method !== 'POST') return sendJson(res, 404, { error: 'not found' });
+  if (!sameOrigin(req)) return sendJson(res, 403, { error: 'cross-origin request refused' });
+
+  if (p === '/api/auth/register') {
+    if (auth.role !== 'admin') return sendJson(res, 403, { error: 'console administrator required' });
+    const { username, password } = await readAuthBody(req);
+    if (typeof username !== 'string' || !AUTH_USERNAME.test(username) || !validPassword(password, 8)) {
+      return sendJson(res, 400, { error: 'use a 3–64 character username (letters, digits, _, . or -) and an 8–1024 character password' });
+    }
+    const role = 'operator';
+    const hashed = await hashPassword(password);
+    const status = await withAuthUsers(async (users) => {
+      const admin = findSessionUser(users, auth);
+      if (!admin) return 401;
+      if (admin.role !== 'admin') return 403;
+      if (users.some(u => u.username === username)) return 409;
+      users.push({ username, password: hashed, role, firstLogin: false, sessionVersion: crypto.randomUUID(),
+        createdAt: new Date().toISOString() });
+      await saveAuthUsers(users);
+      return 201;
+    });
+    if (status === 401) return denyAuth(res);
+    if (status === 403) return sendJson(res, 403, { error: 'console administrator required' });
+    if (status === 409) return sendJson(res, 409, { error: 'username already taken' });
+    await pgLogActivity(null, 'user_registered', 'user', null, { username, role }, ip);
+    return sendJson(res, 201, { ok: true, username, role });
+  }
+  if (p === '/api/auth/change-password') {
+    const { currentPassword, newPassword } = await readAuthBody(req);
+    if (!validPassword(currentPassword) || !validPassword(newPassword, 8)) {
+      return sendJson(res, 400, { error: 'current password and a new password of 8–1024 characters are required' });
+    }
+    return withAuthUsers(async (users) => {
+      const user = findSessionUser(users, auth);
+      if (!user) return denyAuth(res);
+      if (!await verifyPassword(currentPassword, user.password)) return sendJson(res, 401, { error: 'invalid credentials' });
+      user.password = await hashPassword(newPassword);
+      user.firstLogin = false;
+      await invalidateSessions(user, users);
+      const token = jwtSign(user);
+      setAuthCookie(req, res, token, JWT_MAX_AGE);
+      return sendJson(res, 200, { ok: true, token });
+    });
+  }
+  if (p === '/api/auth/verify') {
+    return sendJson(res, 200, { valid: true, username: auth.username, role: auth.role });
+  }
+  if (p === '/api/auth/logout') {
+    return withAuthUsers(async (users) => {
+      const user = findSessionUser(users, auth);
+      if (!user) return denyAuth(res);
+      await invalidateSessions(user, users);
+      setAuthCookie(req, res, '', 0);
+      return sendJson(res, 200, { ok: true });
+    });
+  }
+  return sendJson(res, 404, { error: 'not found' });
+}
+
+async function serveStatic(req, res, urlPath, devBypass) {
+  let rel = urlPath === '/' ? '/index.html' : urlPath;
+  // Every SPA view can resolve to the app shell, including deep links.
+  const isAppShell = rel === '/index.html' || !path.extname(rel);
+  if (isAppShell && !devBypass && !await getSession(req)) rel = '/login.html';
+  if (isAppShell || rel === '/login.html') res.setHeader('Cache-Control', 'no-store');
   const full = path.join(PUBLIC_DIR, rel);
   if (!full.startsWith(PUBLIC_DIR)) { res.writeHead(403); res.end(); return; }
   try {
@@ -3357,89 +3706,261 @@ async function serveRunAsset(req, res, id, rest) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
-  const u = new URL(req.url, 'http://localhost');
-  const p = u.pathname;
+function isLoopback(address) {
+  return address === '::1' || /^(?:::ffff:)?127\./.test(address);
+}
 
+function getMeta(req) {
+  const meta = { version: VERSION };
+  return isLoopback(req.socket.remoteAddress) ? { ...meta, binary: BIN, root: ROOT } : meta;
+}
+
+// ---------------------------------------------------------------------------
+// Console hardening (SEC-007): security headers, Host/Origin allowlists, rate
+// limits, tier classification, secret redaction, idempotent launches,
+// serialized config writes and pruning of finished jobs / idle REPLs.
+// ---------------------------------------------------------------------------
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  // The static shell still ships inline scripts/styles and onclick handlers;
+  // replacing them with nonces/hashes is the SPA's own work, not this pass.
+  'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+};
+function applySecurityHeaders(res, isApi) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
+  if (isApi) res.setHeader('Cache-Control', 'no-store');
+}
+
+// NEUROSPLOIT_WEB_TRUSTED_HOSTS is a comma-separated list of hostnames
+// (optionally host:port). A rebound DNS name (evil.com resolving to the
+// console) matches neither the loopback defaults nor the address the client
+// actually dialled, and is refused.
+function parseTrustedHosts() {
+  const entries = String(process.env.NEUROSPLOIT_WEB_TRUSTED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (entries.includes('*')) {
+    console.error('WARNING: NEUROSPLOIT_WEB_TRUSTED_HOSTS ignores "*" — it would allow every host');
+  }
+  return entries.filter((e) => e !== '*');
+}
+const TRUSTED_HOSTS = parseTrustedHosts();
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+function hostPart(host) {
+  const m = String(host || '').trim().match(/^(\[[^\]]+\]|[^:]+)(?::\d+)?$/);
+  return (m ? m[1] : String(host || '')).replace(/^\[|\]$/g, '').toLowerCase();
+}
+function trustedHostMatch(entry, host, hostname) {
+  const e = entry.toLowerCase();
+  if (e.includes(':') && !e.startsWith('[')) return e === String(host || '').toLowerCase();
+  return hostPart(e) === hostname;
+}
+function hostAllowed(req) {
+  const host = req.headers.host;
+  if (!host) return true; // nothing to rebound — in-process / CLI callers
+  const hostname = hostPart(host);
+  if (TRUSTED_HOSTS.some((e) => trustedHostMatch(e, host, hostname))) return true;
+  // "127.anything" is not enough: 127.0.0.1.evil.example would pass a bare
+  // prefix check, so loopback means an actual 127/8 literal.
+  if (LOOPBACK_HOSTS.has(hostname) || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
+  // Direct-IP access to a wildcard bind keeps working (Host is what the
+  // client dialled); a forged DNS name matches nothing above.
+  return hostname === hostPart(req.socket && req.socket.localAddress);
+}
+function originAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // curl / CLI send none; browsers always send one cross-site
+  let host;
+  try { host = new URL(origin).host; } catch { return false; }
+  if (String(host).toLowerCase() === String(req.headers.host || '').toLowerCase()) return true;
+  return TRUSTED_HOSTS.some((e) => trustedHostMatch(e, host, hostPart(host)));
+}
+
+// Rate limits: token bucket per session (or peer when unauthenticated), keyed
+// per route class. Login keeps its pre-existing 10/min per-peer limiter.
+const RATE_WINDOW_MS = 60_000;
+const RATE_LIMITS = [
+  { name: 'launch', max: 6, match: (m, p) => m === 'POST' && (p === '/api/exploit' || p === '/api/repl') },
+  { name: 'stdin', max: 120, match: (m, p) => m === 'POST' && (/^\/api\/exploit\/[^/]+\/input$/.test(p) || /^\/api\/repl\/[^/]+\/input$/.test(p)) },
+  { name: 'heavy', max: 10, match: (m, p) => m !== 'GET' && m !== 'HEAD' && (p === '/api/keys' || /^\/api\/keys\/(verify|detect)$/.test(p) || p.startsWith('/api/leads/') || /\/retests?(?:\/|$)/.test(p)) },
+];
+const rateBuckets = new Map();
+function rateLimit(req, p) {
+  if (p === '/api/auth/login') return null; // reserveLoginAttempt owns login
+  const rule = RATE_LIMITS.find((r) => r.match(req.method, p)) || { name: 'default', max: 300 };
+  const identity = (jwtVerify(extractToken(req)) || {}).username || req.socket.remoteAddress || '';
+  const key = `${identity} ${rule.name}`;
+  const now = Date.now();
+  let bucket = rateBuckets.get(key);
+  if (!bucket || now >= bucket.reset) {
+    if (rateBuckets.size > 4096) for (const [k, b] of rateBuckets) if (now >= b.reset) rateBuckets.delete(k);
+    bucket = { count: 0, reset: now + RATE_WINDOW_MS };
+    rateBuckets.set(key, bucket);
+  }
+  if (++bucket.count > rule.max) return Math.max(1, Math.ceil((bucket.reset - now) / 1000));
+  return null;
+}
+
+// Tier classification: R read, W launch/drive, D destructive/secret-write.
+// viewer = R, operator = R+W, admin = R+W+D.
+const TIER_TABLE = [
+  // stdin stays W — its content allowlist is a spec of its own.
+  { method: 'POST', pattern: /^\/api\/exploit\/[^/]+\/input$/, tier: 'W' },
+  { method: 'POST', pattern: /^\/api\/repl\/[^/]+\/input$/, tier: 'W' },
+  // D: bulk delete.
+  { method: 'DELETE', pattern: /^\/api\/runs$/, tier: 'D' },
+];
+const ROLE_TIERS = { viewer: ['R'], operator: ['R', 'W'], admin: ['R', 'W', 'D'] };
+function routeTier(method, p) {
+  for (const entry of TIER_TABLE) if (entry.method === method && entry.pattern.test(p)) return entry.tier;
+  return method === 'GET' || method === 'HEAD' ? 'R' : 'W';
+}
+function tierRefusal(role) {
+  return role === 'viewer' ? 'this console account is read-only' : 'this action requires an administrator account';
+}
+function hasTierD(req) {
+  return !req.authUser || (ROLE_TIERS[req.authUser.role] || []).includes('D');
+}
+
+// JSON body policy: unsafe methods carry JSON except on the upload routes,
+// which run their own raw-body policy.
+function wantsJsonBody(method, p) {
+  return ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method) && p !== '/api/upload' && p !== '/api/authorization/letter';
+}
+function bodyPresent(req) {
+  return Number(req.headers['content-length'] || 0) > 0 || !!req.headers['transfer-encoding'];
+}
+function jsonContentType(req) {
+  return /^application\/json\s*(?:;|$)/i.test(req.headers['content-type'] || '');
+}
+
+// Serialize each config file's read-modify-writes so concurrent requests stop
+// dropping each other's entries (M10).
+const configLocks = new Map();
+function withConfigLock(name, fn) {
+  const prev = configLocks.get(name) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run.then(() => {}, () => {});
+  configLocks.set(name, tail);
+  tail.then(() => { if (configLocks.get(name) === tail) configLocks.delete(name); });
+  return run;
+}
+
+// Redaction: integration GETs mask secret-named leaves; the vault IS a secret
+// store, so every string value in it is masked. `?reveal=1` needs tier D, and
+// a PUT carrying sentinels back keeps the stored value (round-trip).
+const SECRET_KEY_RE = /(token|secret|pat|password|passwd|credential|api[-_]?key|private[-_]?key|access[-_]?key)/i;
+function maskSentinel(value) {
+  return { __masked__: true, preview: `…${String(value).slice(-4)}` };
+}
+function isMaskedSentinel(v) {
+  return !!v && typeof v === 'object' && v.__masked__ === true;
+}
+function maskSecrets(value, maskAllStrings) {
+  if (typeof value === 'string') return maskAllStrings && value ? maskSentinel(value) : value;
+  if (Array.isArray(value)) return value.map((v) => maskSecrets(v, maskAllStrings));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = maskSecrets(v, maskAllStrings || SECRET_KEY_RE.test(k));
+    return out;
+  }
+  return value;
+}
+const DROP_SENTINEL = Symbol('sentinel-without-stored-value');
+function restoreSentinels(incoming, previous) {
+  if (isMaskedSentinel(incoming)) return isMaskedSentinel(previous) ? DROP_SENTINEL : previous;
+  if (Array.isArray(incoming)) {
+    return incoming
+      .map((v, i) => restoreSentinels(v, Array.isArray(previous) ? previous[i] : undefined))
+      .filter((v) => v !== DROP_SENTINEL);
+  }
+  if (incoming && typeof incoming === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(incoming)) {
+      const restored = restoreSentinels(v, previous && typeof previous === 'object' ? previous[k] : undefined);
+      if (restored !== DROP_SENTINEL) out[k] = restored;
+    }
+    return out;
+  }
+  return incoming;
+}
+
+// Idempotent launches (M9): an Idempotency-Key replays its stored response for
+// 24 h, 422s on a different body, and a key-less duplicate (mode, target)
+// attaches via 409 {error:'already running', id}.
+const IDEMPOTENCY_TTL_MS = 24 * 3600 * 1000;
+const idempotencyStore = new Map();
+function pruneIdempotency() {
+  const now = Date.now();
+  for (const [key, entry] of idempotencyStore) if (now - entry.at > IDEMPOTENCY_TTL_MS) idempotencyStore.delete(key);
+}
+
+// Pruning (M12): finished jobs are evicted after JOB_TTL and their web-jobs/
+// file deleted; idle REPL sessions get their child killed.
+const JOB_TTL_MS = (Number(process.env.NEUROSPLOIT_WEB_JOB_TTL_MIN) || 30) * 60_000;
+const REPL_IDLE_MS = (Number(process.env.NEUROSPLOIT_WEB_REPL_IDLE_MIN) || 30) * 60_000;
+function sweepPrunable() {
+  const now = Date.now();
+  for (const [id, job] of jobs) {
+    if (job.done && now - (job.doneAt || job.startedAt) >= JOB_TTL_MS) {
+      deleteJobFile(id);
+      jobs.delete(id);
+    }
+  }
+  for (const session of replSessions.values()) {
+    if (!session.done && now - session.lastActive >= REPL_IDLE_MS) {
+      try { session.child.kill('SIGTERM'); } catch { /* already gone */ }
+    }
+  }
+  pruneIdempotency();
+}
+
+async function handleRequest(req, res, webAuth) {
   try {
-    // ---- static ----
-    if (req.method === 'GET' && !p.startsWith('/api/')) {
-      return serveStatic(req, res, p);
-    }
+    const u = new URL(req.url, 'http://localhost');
+    const p = u.pathname;
+    const devBypass = devAuthBypass(req, webAuth);
+    const isApi = p === '/api' || p.startsWith('/api/');
 
-    // ---- auth endpoints (unauthenticated) ----
-    if (p.startsWith('/api/auth/')) {
-      const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || '';
-      if (req.method === 'GET' && p === '/api/auth/status') {
-        const users = await loadAuthUsers();
-        return sendJson(res, 200, { enabled: AUTH_ENABLED, first_login: users.length > 0 && users[0].firstLogin === true, no_users: users.length === 0, hasUsers: users.length > 0 });
-      }
-      if (req.method === 'POST' && p === '/api/auth/login') {
-        if (!authRateCheck(ip)) return sendJson(res, 429, { error: 'too many attempts, try again later' });
-        const body = await readBody(req);
-        const { username, password } = body;
-        if (!username || !password) return sendJson(res, 400, { error: 'username and password required' });
-        const users = await loadAuthUsers();
-        const user = users.find(u => u.username === username);
-        if (!user) return sendJson(res, 401, { error: 'invalid credentials' });
-        const ok = await verifyPassword(password, user.password);
-        if (!ok) return sendJson(res, 401, { error: 'invalid credentials' });
-        user.lastLogin = new Date().toISOString();
-        await saveAuthUsers(users);
-        const token = jwtSign({ username: user.username, role: user.role });
-        res.setHeader('Set-Cookie', `ns_token=${token}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${JWT_EXPIRY_HOURS * 3600}`);
-        return sendJson(res, 200, { token, username: user.username, role: user.role, firstLogin: !!user.firstLogin });
-      }
-      if (req.method === 'POST' && p === '/api/auth/register') {
-        if (!authRateCheck(ip)) return sendJson(res, 429, { error: 'too many attempts, try again later' });
-        const body = await readBody(req);
-        const { username, password } = body;
-        if (!username || username.length < 3) return sendJson(res, 400, { error: 'username must be at least 3 characters' });
-        if (!password || password.length < 8) return sendJson(res, 400, { error: 'password must be at least 8 characters' });
-        if (!/^[a-zA-Z0-9_.-]+$/.test(username)) return sendJson(res, 400, { error: 'username may only contain letters, digits, _, . and -' });
-        const users = await loadAuthUsers();
-        if (users.find(u => u.username === username)) return sendJson(res, 409, { error: 'username already taken' });
-        const role = users.length === 0 ? 'admin' : 'operator';
-        users.push({ username, password: await hashPassword(password), role, firstLogin: false, createdAt: new Date().toISOString() });
-        await saveAuthUsers(users);
-        await pgLogActivity(null, 'user_registered', 'user', null, { username, role }, ip);
-        return sendJson(res, 201, { ok: true, username, role });
-      }
-      if (req.method === 'POST' && p === '/api/auth/change-password') {
-        const auth = requireAuth(req, res); if (!auth) return;
-        const body = await readBody(req);
-        const { currentPassword, newPassword } = body;
-        if (!newPassword || newPassword.length < 8) return sendJson(res, 400, { error: 'new password must be at least 8 characters' });
-        const users = await loadAuthUsers();
-        const user = users.find(u => u.username === auth.username);
-        if (!user) return sendJson(res, 404, { error: 'user not found' });
-        if (currentPassword) {
-          const ok = await verifyPassword(currentPassword, user.password);
-          if (!ok) return sendJson(res, 401, { error: 'current password is wrong' });
-        }
-        user.password = await hashPassword(newPassword);
-        user.firstLogin = false;
-        await saveAuthUsers(users);
-        const token = jwtSign({ username: user.username, role: user.role });
-        res.setHeader('Set-Cookie', `ns_token=${token}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${JWT_EXPIRY_HOURS * 3600}`);
-        return sendJson(res, 200, { ok: true, token });
-      }
-      if (req.method === 'POST' && p === '/api/auth/verify') {
-        const auth = requireAuth(req, res); if (!auth) return;
-        return sendJson(res, 200, { valid: true, username: auth.username, role: auth.role });
-      }
-      if (req.method === 'POST' && p === '/api/auth/logout') {
-        res.setHeader('Set-Cookie', 'ns_token=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0');
-        return sendJson(res, 200, { ok: true });
-      }
-      return sendJson(res, 404, { error: 'not found' });
+    // 1. security headers, 2. Host allowlist, 3. static, 4. rate limit,
+    // 5. Origin allowlist, then the JSON body policy and the auth gate.
+    applySecurityHeaders(res, isApi);
+    if (!hostAllowed(req)) {
+      return sendJson(res, 403, { error: 'request Host is not in NEUROSPLOIT_WEB_TRUSTED_HOSTS' });
     }
+    if (req.method === 'GET' && !isApi) return await serveStatic(req, res, p, devBypass);
 
-    // ---- auth gate: everything below /api/ requires a valid token ----
-    if (AUTH_ENABLED && p.startsWith('/api/')) {
-      const auth = requireAuth(req, res); if (!auth) return;
-      req.authUser = auth;
+    if (isApi) {
+      const retryAfter = rateLimit(req, p);
+      if (retryAfter) {
+        res.setHeader('Retry-After', String(retryAfter));
+        return sendJson(res, 429, { error: 'too many requests, try again later' });
+      }
+      if (['POST', 'PUT', 'DELETE'].includes(req.method) && !originAllowed(req)) {
+        return sendJson(res, 403, { error: 'cross-origin request refused' });
+      }
+      // Checked before the auth gate so a mis-typed body is refused as 415
+      // before anything runs; upload routes keep their raw-body policy and
+      // auth routes keep readAuthBody's own 415.
+      if (!p.startsWith('/api/auth/') && wantsJsonBody(req.method, p) && bodyPresent(req) && !jsonContentType(req)) {
+        return sendJson(res, 415, { error: 'application/json is required' });
+      }
     }
+    if (p.startsWith('/api/auth/')) return await handleAuthRoute(req, res, p, webAuth);
+
+    // Gate every other API route, including metadata and event streams.
+    if (isApi && !devBypass) {
+      req.authUser = await getSession(req);
+      if (!req.authUser) return denyAuth(res);
+      // R read, W launch/drive, D destructive. viewer = R only (SEC-005),
+      // operator = R+W, admin = R+W+D.
+      const tier = routeTier(req.method, p);
+      if (!(ROLE_TIERS[req.authUser.role] || []).includes(tier)) {
+        return sendJson(res, 403, { error: tierRefusal(req.authUser.role) });
+      }
+    }
+    if (req.method === 'GET' && p === '/api/meta') return sendJson(res, 200, getMeta(req));
 
     // ---- agents / lead board ----
     if (req.method === 'GET' && p === '/api/agents') {
@@ -3525,6 +4046,10 @@ const server = http.createServer(async (req, res) => {
     }
     // Delete ALL runs (must come before the single-run matcher below).
     if (req.method === 'DELETE' && p === '/api/runs') {
+      const body = await readBody(req);
+      if (body.confirm !== 'DELETE ALL') {
+        return sendJson(res, 400, { error: 'bulk delete requires the body {"confirm":"DELETE ALL"}' });
+      }
       const n = await deleteAllRuns();
       return sendJson(res, 200, { ok: true, deleted: n });
     }
@@ -3542,6 +4067,24 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && p === '/api/exploit') {
       const body = await readBody(req);
+      const idemKey = String(req.headers['idempotency-key'] || '').slice(0, 200);
+      const idemScope = `${(req.authUser && req.authUser.username) || 'dev'} ${idemKey}`;
+      let idemHash = null;
+      if (idemKey) {
+        pruneIdempotency();
+        idemHash = crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex');
+        const prev = idempotencyStore.get(idemScope);
+        if (prev) {
+          if (prev.bodyHash !== idemHash) {
+            return sendJson(res, 422, { error: 'this Idempotency-Key was already used with a different request body' });
+          }
+          return sendJson(res, prev.status, prev.body); // replay — one key, one job
+        }
+      } else {
+        const dupTarget = body.target || body.repo || body.artifactPath || '';
+        const dup = dupTarget && [...jobs.values()].find((j) => !j.done && j.dupKey === `${body.mode || 'run'} ${dupTarget}`);
+        if (dup) return sendJson(res, 409, { error: 'already running', id: dup.id });
+      }
       // run/whitebox/greybox go through a real REPL session so the operator
       // can keep sending it input while it streams; host/aitest/skills need
       // the onboarding scope picker (an interactive menu that only works on
@@ -3550,7 +4093,11 @@ const server = http.createServer(async (req, res) => {
       const replCapable = ['run', 'whitebox', 'greybox'].includes(replMode)
         && !replBlockers(body.extraArgs, replMode).length;
       const job = replCapable ? await startJobViaRepl(body) : await startJob(body);
-      return sendJson(res, 200, { id: job.id, interactive: !!job.repl });
+      const response = { id: job.id, interactive: !!job.repl };
+      if (idemKey) {
+        idempotencyStore.set(idemScope, { bodyHash: idemHash, at: Date.now(), status: 200, body: response });
+      }
+      return sendJson(res, 200, response);
     }
     m = p.match(/^\/api\/exploit\/([^/]+)$/);
     if (req.method === 'GET' && m) {
@@ -3587,7 +4134,12 @@ const server = http.createServer(async (req, res) => {
       if (!alive) {
         // Nothing left to stop (the run already exited — e.g. it failed to
         // launch). Mark it done so the UI stops showing it as running.
-        if (!job.done) { job.done = true; job.phase = 'stopped'; job.push({ type: 'done', exitCode: job.exitCode ?? 0 }); }
+        if (!job.done) {
+          job.done = true;
+          job.phase = 'stopped';
+          job.push({ type: 'snapshot', ...job.snapshot() });
+          job.push({ type: 'done', ...job.snapshot(), exitCode: job.exitCode ?? 0 });
+        }
         return sendJson(res, 200, { ok: true, note: 'already stopped' });
       }
       if (job.repl && child.stdin && child.stdin.writable) {
@@ -3648,7 +4200,7 @@ const server = http.createServer(async (req, res) => {
       if (!job.repl || !job.child?.stdin?.writable) {
         return sendJson(res, 409, { error: 'this job is not an interactive session (host/aitest/skills engagements run non-interactively)' });
       }
-      const body = await readBody(req);
+      const body = await readBody(req, 65_536);
       job.child.stdin.write(String(body.line ?? '') + '\n');
       return sendJson(res, 200, { ok: true });
     }
@@ -3656,7 +4208,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && m) {
       const job = jobs.get(m[1]);
       if (!job) { res.writeHead(404); return res.end(); }
-      sseInit(res);
+      if (!await sseInit(req, res)) return;
       // replay what already happened
       for (const evt of job.feed) sseSend(res, evt.type, evt);
       sseSend(res, 'snapshot', job.snapshot());
@@ -3664,7 +4216,7 @@ const server = http.createServer(async (req, res) => {
       const onEvt = (evt) => sseSend(res, evt.type, evt);
       job.on('event', onEvt);
       const ping = setInterval(() => res.write(':ping\n\n'), 20000);
-      req.on('close', () => { job.off('event', onEvt); clearInterval(ping); });
+      res.once('close', () => { job.off('event', onEvt); clearInterval(ping); });
       return;
     }
 
@@ -3683,12 +4235,37 @@ const server = http.createServer(async (req, res) => {
       const cm = p.match(/^\/api\/chat\/([\w-]{1,64})$/);
       if (cm && req.method === 'GET') {
         const c = await chatRead(cm[1]);
-        return c ? sendJson(res, 200, c) : sendJson(res, 404, { error: 'no such conversation' });
+        if (!c) return sendJson(res, 404, { error: 'no such conversation' });
+        const act = activeChats.get(cm[1]);
+        return sendJson(res, 200, {
+          ...c,
+          running: !!act && !act.done,
+          activePlan: act ? act.plan : null,
+          planningMsg: act ? act.planningMsg : '',
+          pendingAnswer: act ? act.answer : '',
+        });
       }
       if (cm && req.method === 'DELETE') {
         if (!sameOrigin(req)) return sendJson(res, 403, { error: 'cross-origin request refused' });
         await fsp.rm(path.join(CHAT_DIR, `${cm[1]}.json`), { force: true });
         return sendJson(res, 200, { ok: true });
+      }
+    }
+    {
+      const stm = p.match(/^\/api\/chat\/([\w-]{1,64})\/stream$/);
+      if (stm && req.method === 'GET') {
+        const act = activeChats.get(stm[1]);
+        if (!act) return sendJson(res, 404, { error: 'no active stream' });
+        if (!await sseInit(req, res)) return;
+        for (const ev of act.events) sseSend(res, 'data', ev);
+        if (act.done) { sseSend(res, 'data', { type: 'saved' }); return res.end(); }
+        const onEv = (ev) => {
+          sseSend(res, 'data', ev);
+          if (ev.type === 'saved') res.end();
+        };
+        act.listeners.add(onEv);
+        res.once('close', () => act.listeners.delete(onEv));
+        return;
       }
     }
     {
@@ -3708,37 +4285,102 @@ const server = http.createServer(async (req, res) => {
         if (body.model) c.model = String(body.model);
         await chatWrite(c);
 
-        sseInit(res);
-        let answer = '';
-        // Tool runs and the grounding verdict are part of the answer, not
-        // decoration around it: an operator reopening the thread needs to see
-        // which commands ran and which citations the server could not resolve.
-        const tools = [];
-        let grounding = null;
-        const r = await chatAsk({
+        if (!await sseInit(req, res)) return;
+        const act = {
+          events: [],
+          listeners: new Set(),
+          answer: '',
+          tools: [],
+          grounding: null,
+          plan: null,
+          planningMsg: '',
+          done: false,
+        };
+        activeChats.set(c.id, act);
+        const broadcast = (ev) => {
+          act.events.push(ev);
+          sseSend(res, 'data', ev);
+          for (const fn of act.listeners) {
+            try { fn(ev); } catch {}
+          }
+        };
+        res.once('close', () => {});
+
+        const chatPromise = chatAsk({
           message,
           history: c.messages.slice(0, -1).map(({ role, content }) => ({ role, content })),
           refs: Array.isArray(body.refs) ? body.refs : [],
           model: c.model || '',
           tools: body.tools === true,
+          mode: body.mode === 'orchestrate' ? 'orchestrate' : 'ask',
+          target: typeof body.target === 'string' ? body.target.trim() : '',
+          workers_max: Number(body.workersMax) > 0 ? Number(body.workersMax) : 0,
+          subscription: body.subscription === true,
         }, (ev) => {
-          if (ev.type === 'text') answer += ev.text;
-          else if (ev.type === 'tool') tools.push(ev);
-          else if (ev.type === 'grounding') grounding = ev;
-          sseSend(res, 'data', ev);
+          if (ev.type === 'text') act.answer += ev.text;
+          else if (ev.type === 'tool') act.tools.push(ev);
+          else if (ev.type === 'grounding') act.grounding = ev;
+          else if (ev.type === 'plan_status') act.planningMsg = ev.message || '';
+          else if (ev.type === 'plan') {
+            act.planningMsg = '';
+            act.plan = {
+              reply: ev.reply || '',
+              target: ev.target || null,
+              workers: (ev.workers || []).map((w) => ({ ...w, status: 'queued', tools: [], output: '', progress: '', error: null })),
+            };
+          } else if (ev.type === 'worker_start' && act.plan) {
+            const w = act.plan.workers.find((x) => x.id === ev.id);
+            if (w) { w.status = 'running'; w.progress = 'starting…'; }
+          } else if (ev.type === 'worker_progress' && act.plan) {
+            const w = act.plan.workers.find((x) => x.id === ev.id);
+            if (w) w.progress = ev.line || '';
+          } else if (ev.type === 'worker_tool' && act.plan) {
+            const w = act.plan.workers.find((x) => x.id === ev.id);
+            if (w) { w.tools.push(ev); w.progress = ''; }
+          } else if (ev.type === 'worker_done' && act.plan) {
+            const w = act.plan.workers.find((x) => x.id === ev.id);
+            if (w) {
+              w.status = ev.status || 'done';
+              w.output = ev.output || '';
+              w.error = ev.error || null;
+              w.progress = '';
+            }
+          }
+          broadcast(ev);
         });
-        if (r.error) sseSend(res, 'data', { type: 'error', message: r.error });
+        act._child = chatPromise._child;
+        const r = await chatPromise;
+        if (r.error) broadcast({ type: 'error', message: r.error });
 
-        if (answer) {
-          const turn = { role: 'assistant', content: answer, at: Date.now() };
-          if (tools.length) turn.tools = tools;
-          if (grounding) turn.grounding = { cited: grounding.cited || [], unresolved: grounding.unresolved || [] };
+        if (act.answer || act.plan) {
+          const turn = { role: 'assistant', content: act.answer, at: Date.now() };
+          if (act.tools.length) turn.tools = act.tools;
+          if (act.grounding) turn.grounding = { cited: act.grounding.cited || [], unresolved: act.grounding.unresolved || [] };
+          if (act.plan) turn.plan = act.plan;
           c.messages.push(turn);
           c.at = Date.now();
           await chatWrite(c);
         }
-        sseSend(res, 'data', { type: 'saved' });
+        act.done = true;
+        broadcast({ type: 'saved' });
+        setTimeout(() => { if (activeChats.get(c.id) === act) activeChats.delete(c.id); }, 30000).unref?.();
         return res.end();
+      }
+    }
+
+    {
+      const stopMatch = p.match(/^\/api\/chat\/([\w-]{1,64})\/stop$/);
+      if (stopMatch && req.method === 'POST') {
+        const act = activeChats.get(stopMatch[1]);
+        if (act && !act.done) {
+          if (act._child) { try { act._child.kill('SIGTERM'); } catch {} }
+          act.done = true;
+          const ev = { type: 'error', message: 'Stopped by user' };
+          act.events.push(ev);
+          for (const fn of act.listeners) { try { fn(ev); } catch {} }
+          for (const fn of act.listeners) { try { fn({ type: 'saved' }); } catch {} }
+        }
+        return sendJson(res, 200, { ok: true });
       }
     }
 
@@ -3750,7 +4392,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && m) {
       const session = replSessions.get(m[1]);
       if (!session) return sendJson(res, 404, { error: 'session not found' });
-      const body = await readBody(req);
+      session.lastActive = Date.now();
+      const body = await readBody(req, 65_536);
       // `data` is raw (whatever the terminal captured); `line` is the older
       // line-oriented form and still gets its newline appended here.
       const raw = body.data != null ? String(body.data) : String(body.line ?? '') + '\n';
@@ -3776,7 +4419,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && m) {
       const session = replSessions.get(m[1]);
       if (!session) { res.writeHead(404); return res.end(); }
-      sseInit(res);
+      if (!await sseInit(req, res)) return;
       for (const chunk of session.buffer) sseSend(res, 'data', { chunk });
       if (session.done) { sseSend(res, 'close', {}); res.end(); return; }
       const onData = (chunk) => sseSend(res, 'data', { chunk });
@@ -3784,7 +4427,7 @@ const server = http.createServer(async (req, res) => {
       session.on('data', onData);
       session.on('close', onClose);
       const ping = setInterval(() => res.write(':ping\n\n'), 20000);
-      req.on('close', () => { session.off('data', onData); session.off('close', onClose); clearInterval(ping); });
+      res.once('close', () => { session.off('data', onData); session.off('close', onClose); clearInterval(ping); });
       return;
     }
 
@@ -4469,10 +5112,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await stats());
     }
 
-    if (req.method === 'GET' && p === '/api/meta') {
-      return sendJson(res, 200, { version: VERSION, binary: BIN, root: ROOT });
-    }
-
     // ---- providers / API keys (persisted to .neurosploit/keys.json) ----
     if (req.method === 'GET' && p === '/api/providers') {
       // Custom providers are listed alongside the built-ins, which is the
@@ -4689,17 +5328,22 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/config/repos') return sendJson(res, 200, await readConfig('repos'));
     if (req.method === 'POST' && p === '/api/config/repos') {
       const body = await readBody(req);
-      const repos = await readConfig('repos');
-      const item = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
-      repos.push(item);
-      await writeConfig('repos', repos);
+      const item = await withConfigLock('repos', async () => {
+        const repos = await readConfig('repos');
+        const entry = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
+        repos.push(entry);
+        await writeConfig('repos', repos);
+        return entry;
+      });
       return sendJson(res, 200, item);
     }
     m = p.match(/^\/api\/config\/repos\/([^/]+)$/);
     if (req.method === 'DELETE' && m) {
-      let repos = await readConfig('repos');
-      repos = repos.filter(r => r.id !== decodeURIComponent(m[1]));
-      await writeConfig('repos', repos);
+      await withConfigLock('repos', async () => {
+        let repos = await readConfig('repos');
+        repos = repos.filter(r => r.id !== decodeURIComponent(m[1]));
+        await writeConfig('repos', repos);
+      });
       return sendJson(res, 200, { ok: true });
     }
 
@@ -4707,17 +5351,22 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/config/domains') return sendJson(res, 200, await readConfig('domains'));
     if (req.method === 'POST' && p === '/api/config/domains') {
       const body = await readBody(req);
-      const domains = await readConfig('domains');
-      const item = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
-      domains.push(item);
-      await writeConfig('domains', domains);
+      const item = await withConfigLock('domains', async () => {
+        const domains = await readConfig('domains');
+        const entry = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
+        domains.push(entry);
+        await writeConfig('domains', domains);
+        return entry;
+      });
       return sendJson(res, 200, item);
     }
     m = p.match(/^\/api\/config\/domains\/([^/]+)$/);
     if (req.method === 'DELETE' && m) {
-      let domains = await readConfig('domains');
-      domains = domains.filter(d => d.id !== decodeURIComponent(m[1]));
-      await writeConfig('domains', domains);
+      await withConfigLock('domains', async () => {
+        let domains = await readConfig('domains');
+        domains = domains.filter(d => d.id !== decodeURIComponent(m[1]));
+        await writeConfig('domains', domains);
+      });
       return sendJson(res, 200, { ok: true });
     }
 
@@ -4725,35 +5374,50 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/config/networks') return sendJson(res, 200, await readConfig('networks'));
     if (req.method === 'POST' && p === '/api/config/networks') {
       const body = await readBody(req);
-      const networks = await readConfig('networks');
-      const item = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
-      networks.push(item);
-      await writeConfig('networks', networks);
+      const item = await withConfigLock('networks', async () => {
+        const networks = await readConfig('networks');
+        const entry = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
+        networks.push(entry);
+        await writeConfig('networks', networks);
+        return entry;
+      });
       return sendJson(res, 200, item);
     }
     m = p.match(/^\/api\/config\/networks\/([^/]+)$/);
     if (req.method === 'DELETE' && m) {
-      let networks = await readConfig('networks');
-      networks = networks.filter(n => n.id !== decodeURIComponent(m[1]));
-      await writeConfig('networks', networks);
+      await withConfigLock('networks', async () => {
+        let networks = await readConfig('networks');
+        networks = networks.filter(n => n.id !== decodeURIComponent(m[1]));
+        await writeConfig('networks', networks);
+      });
       return sendJson(res, 200, { ok: true });
     }
 
     // ---- Config CRUD: integrations ----
-    if (req.method === 'GET' && p === '/api/config/integrations') return sendJson(res, 200, await readConfig('integrations'));
+    if (req.method === 'GET' && p === '/api/config/integrations') {
+      const integs = await readConfig('integrations');
+      if (u.searchParams.get('reveal') === '1') {
+        if (!hasTierD(req)) return sendJson(res, 403, { error: 'revealing stored secrets requires an administrator account' });
+        return sendJson(res, 200, integs);
+      }
+      return sendJson(res, 200, integs.map((i) => maskSecrets(i, false)));
+    }
     m = p.match(/^\/api\/config\/integrations\/([^/]+)$/);
     if (req.method === 'PUT' && m) {
       const body = await readBody(req);
       const id = decodeURIComponent(m[1]);
-      const cfg = body.config || {};
-      const validation = await validateIntegration(id, cfg);
-      let integs = await readConfig('integrations');
-      const idx = integs.findIndex(i => i.id === id);
-      const entry = { id, ...body, validation };
-      if (idx >= 0) integs[idx] = { ...integs[idx], ...entry };
-      else integs.push(entry);
-      await writeConfig('integrations', integs);
-      return sendJson(res, 200, { ...integs.find(i => i.id === id), validation });
+      return await withConfigLock('integrations', async () => {
+        let integs = await readConfig('integrations');
+        const stored = integs.find(i => i.id === id) || {};
+        const restored = restoreSentinels(body, stored);
+        const validation = await validateIntegration(id, restored.config || {});
+        const entry = { id, ...restored, validation };
+        const idx = integs.findIndex(i => i.id === id);
+        if (idx >= 0) integs[idx] = { ...integs[idx], ...entry };
+        else integs.push(entry);
+        await writeConfig('integrations', integs);
+        return sendJson(res, 200, maskSecrets({ ...integs.find(i => i.id === id), validation }, false));
+      });
     }
 
     // ---- Config: settings ----
@@ -4765,11 +5429,22 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- Config: vault ----
-    if (req.method === 'GET' && p === '/api/config/vault') return sendJson(res, 200, await readConfigObj('vault'));
+    if (req.method === 'GET' && p === '/api/config/vault') {
+      const vault = await readConfigObj('vault');
+      if (u.searchParams.get('reveal') === '1') {
+        if (!hasTierD(req)) return sendJson(res, 403, { error: 'revealing stored secrets requires an administrator account' });
+        return sendJson(res, 200, vault);
+      }
+      return sendJson(res, 200, maskSecrets(vault, true));
+    }
     if (req.method === 'PUT' && p === '/api/config/vault') {
       const body = await readBody(req);
-      await writeConfig('vault', body);
-      return sendJson(res, 200, body);
+      return await withConfigLock('vault', async () => {
+        const stored = await readConfigObj('vault');
+        const restored = restoreSentinels(body, stored);
+        await writeConfig('vault', restored);
+        return sendJson(res, 200, maskSecrets(restored, true));
+      });
     }
 
     // ---- Config CRUD: projects / orgs ----
@@ -4781,47 +5456,53 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const name = String(body.name || '').trim();
       if (!name) return sendJson(res, 400, { error: 'project name is required' });
-      const projects = await readConfig('projects');
-      const item = {
-        id: crypto.randomUUID(),
-        org: String(body.org || 'Default').trim() || 'Default',
-        name,
-        targets: normalizeTargets(body.targets ?? body.target),
-        description: String(body.description || '').trim(),
-        runIds: Array.isArray(body.runIds) ? body.runIds.map(String) : [],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      projects.push(item);
-      await writeConfig('projects', projects);
-      return sendJson(res, 200, item);
+      return await withConfigLock('projects', async () => {
+        const projects = await readConfig('projects');
+        const item = {
+          id: crypto.randomUUID(),
+          org: String(body.org || 'Default').trim() || 'Default',
+          name,
+          targets: normalizeTargets(body.targets ?? body.target),
+          description: String(body.description || '').trim(),
+          runIds: Array.isArray(body.runIds) ? body.runIds.map(String) : [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        projects.push(item);
+        await writeConfig('projects', projects);
+        return sendJson(res, 200, item);
+      });
     }
     m = p.match(/^\/api\/projects\/([^/]+)$/);
     if (req.method === 'PUT' && m) {
       const body = await readBody(req);
       const id = decodeURIComponent(m[1]);
-      let projects = await readConfig('projects');
-      const idx = projects.findIndex(x => x.id === id);
-      if (idx < 0) return sendJson(res, 404, { error: 'project not found' });
-      const prev = projects[idx];
-      projects[idx] = {
-        ...prev,
-        org: body.org != null ? (String(body.org).trim() || 'Default') : prev.org,
-        name: body.name != null ? (String(body.name).trim() || prev.name) : prev.name,
-        targets: body.targets != null || body.target != null ? normalizeTargets(body.targets ?? body.target) : prev.targets,
-        description: body.description != null ? String(body.description).trim() : prev.description,
-        runIds: Array.isArray(body.runIds) ? body.runIds.map(String) : prev.runIds,
-        updatedAt: new Date().toISOString(),
-      };
-      await writeConfig('projects', projects);
-      return sendJson(res, 200, projects[idx]);
+      return await withConfigLock('projects', async () => {
+        let projects = await readConfig('projects');
+        const idx = projects.findIndex(x => x.id === id);
+        if (idx < 0) return sendJson(res, 404, { error: 'project not found' });
+        const prev = projects[idx];
+        projects[idx] = {
+          ...prev,
+          org: body.org != null ? (String(body.org).trim() || 'Default') : prev.org,
+          name: body.name != null ? (String(body.name).trim() || prev.name) : prev.name,
+          targets: body.targets != null || body.target != null ? normalizeTargets(body.targets ?? body.target) : prev.targets,
+          description: body.description != null ? String(body.description).trim() : prev.description,
+          runIds: Array.isArray(body.runIds) ? body.runIds.map(String) : prev.runIds,
+          updatedAt: new Date().toISOString(),
+        };
+        await writeConfig('projects', projects);
+        return sendJson(res, 200, projects[idx]);
+      });
     }
     if (req.method === 'DELETE' && m) {
-      let projects = await readConfig('projects');
-      const before = projects.length;
-      projects = projects.filter(x => x.id !== decodeURIComponent(m[1]));
-      await writeConfig('projects', projects);
-      return sendJson(res, 200, { ok: true, removed: before - projects.length });
+      return await withConfigLock('projects', async () => {
+        let projects = await readConfig('projects');
+        const before = projects.length;
+        projects = projects.filter(x => x.id !== decodeURIComponent(m[1]));
+        await writeConfig('projects', projects);
+        return sendJson(res, 200, { ok: true, removed: before - projects.length });
+      });
     }
 
     // ---- Config: guardrails ----
@@ -4904,7 +5585,6 @@ const server = http.createServer(async (req, res) => {
 
     // ----- Persistent storage API (PostgreSQL or file fallback) -----
     if (req.method === 'GET' && p === '/api/db/runs') {
-      const user = requireAuth(req, res); if (!user) return;
       const url = new URL(req.url, `http://${req.headers.host}`);
       const limit = Math.min(200, Number(url.searchParams.get('limit')) || 50);
       const offset = Number(url.searchParams.get('offset')) || 0;
@@ -4914,14 +5594,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { runs: Array.isArray(fileRuns) ? fileRuns.slice(offset, offset + limit) : [], source: 'file' });
     }
     if (req.method === 'GET' && p.match(/^\/api\/db\/runs\/([^/]+)\/findings$/)) {
-      const user = requireAuth(req, res); if (!user) return;
       const runId = p.split('/')[4];
       const pgFindings = await pgGetFindings(runId);
       if (pgFindings) return sendJson(res, 200, { findings: pgFindings, source: 'postgresql' });
       return sendJson(res, 200, { findings: [], source: 'file' });
     }
     if (req.method === 'GET' && p === '/api/db/stats') {
-      const user = requireAuth(req, res); if (!user) return;
       const pgStats = await pgGetStats();
       if (pgStats) return sendJson(res, 200, pgStats);
       return sendJson(res, 200, { total_runs: 0, active_runs: 0, total_findings: 0, critical_findings: 0, high_findings: 0, validated_findings: 0 });
@@ -4930,7 +5608,6 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { connected: !!pgPool, engine: pgPool ? 'postgresql' : 'file' });
     }
     if (req.method === 'GET' && p === '/api/cost') {
-      const user = requireAuth(req, res); if (!user) return;
       try {
         const costPath = path.join(ROOT, 'cost.json');
         const data = JSON.parse(await fsp.readFile(costPath, 'utf8'));
@@ -4938,7 +5615,6 @@ const server = http.createServer(async (req, res) => {
       } catch { return sendJson(res, 200, { total_usd: 0, by_agent: {}, budget_usd: null }); }
     }
     if (req.method === 'GET' && p === '/api/coverage') {
-      const user = requireAuth(req, res); if (!user) return;
       try {
         const covPath = path.join(ROOT, 'coverage.json');
         const data = JSON.parse(await fsp.readFile(covPath, 'utf8'));
@@ -4946,7 +5622,6 @@ const server = http.createServer(async (req, res) => {
       } catch { return sendJson(res, 200, { classes: {}, gaps: [], total_classes: 0, covered: 0 }); }
     }
     if (req.method === 'GET' && p === '/api/traffic') {
-      const user = requireAuth(req, res); if (!user) return;
       try {
         const harPath = path.join(ROOT, 'runs', 'traffic.har');
         const data = await fsp.readFile(harPath, 'utf8');
@@ -5038,23 +5713,50 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 404, { error: 'not found' });
   } catch (err) {
+    if (res.writableEnded || res.destroyed) return;
+    if (res.headersSent) return res.end();
     sendJson(res, err.status || 500, { error: err.message });
   }
-});
+}
 
-loadPersistedJobs();
-loadKeys();
-ensureDefaultUser().catch(e => console.error('auth init error:', e.message));
+function startServer({ port = PORT, host = process.env.NEUROSPLOIT_WEB_HOST } = {}) {
+  loadPersistedJobs();
+  loadKeys();
+  const devRequested = process.env.NEUROSPLOIT_WEB_AUTH === 'none';
+  const webAuth = { dev: false, ready: JWT_SECRET ? ensureDefaultUser() : Promise.resolve() };
+  webAuth.ready.catch(() => console.error('  WARNING: console account initialization failed'));
 
-// NEUROSPLOIT_WEB_HOST pins the bind address (the installer's launcher uses
-// 127.0.0.1); unset keeps the historical all-interfaces bind.
-server.listen(PORT, process.env.NEUROSPLOIT_WEB_HOST || undefined, async () => {
-  console.log(`NeuroSploit v${VERSION} web console → http://${process.env.NEUROSPLOIT_WEB_HOST && process.env.NEUROSPLOIT_WEB_HOST !== '0.0.0.0' ? process.env.NEUROSPLOIT_WEB_HOST : 'localhost'}:${PORT}`);
-  console.log(`  binary : ${BIN || '(not found — build neurosploit-rs first)'}`);
-  console.log(`  agents : ${AGENTS_DIR}`);
-  console.log(`  runs   : ${RUNS_DIR}`);
-  console.log(`  db     : ${pgPool ? 'PostgreSQL connected' : 'file storage (no PostgreSQL)'}`);
-  const resumable = [...jobs.values()].filter((j) => j.interrupted && j.resumable).length;
-  if (resumable) console.log(`  jobs   : ${resumable} interrupted run(s) can be resumed`);
-  await pgInitSchema();
-});
+  const server = http.createServer((req, res) => handleRequest(req, res, webAuth));
+  return server.listen(port, host || '127.0.0.1', async () => {
+    const { address, port: boundPort } = server.address();
+    const urlHost = address.includes(':') ? `[${address}]` : address;
+    const loopback = isLoopback(address);
+    webAuth.dev = devRequested && loopback;
+    console.log(`NeuroSploit v${VERSION} web console → http://${urlHost}:${boundPort}`);
+    if (webAuth.dev) {
+      console.log('  WARNING: console authentication is disabled (local development only; do not forward this port)');
+    } else if (devRequested) {
+      console.log('  WARNING: NEUROSPLOIT_WEB_AUTH=none ignored on a non-loopback bind');
+    }
+    if (!loopback) {
+      console.log(`  WARNING: non-loopback web console bind at ${urlHost}:${boundPort} (auth: JWT)`);
+    }
+    if (!JWT_SECRET && !webAuth.dev) console.log('  WARNING: console sign-in unavailable until NS_JWT_SECRET is configured');
+    console.log(`  binary : ${BIN || '(not found — build neurosploit-rs first)'}`);
+    console.log(`  agents : ${AGENTS_DIR}`);
+    console.log(`  runs   : ${RUNS_DIR}`);
+    console.log(`  db     : ${pgPool ? 'PostgreSQL connected' : 'file storage (no PostgreSQL)'}`);
+    const resumable = [...jobs.values()].filter((j) => j.interrupted && j.resumable).length;
+    if (resumable) console.log(`  jobs   : ${resumable} interrupted run(s) can be resumed`);
+    const scheduler = setInterval(contPoll, 60000);
+    scheduler.unref();
+    const pruner = setInterval(sweepPrunable, Math.min(60_000, Math.max(250, Math.min(JOB_TTL_MS, REPL_IDLE_MS) / 3)));
+    pruner.unref();
+    server.once('close', () => { clearInterval(scheduler); clearInterval(pruner); });
+    await pgInitSchema();
+  });
+}
+
+if (require.main === module) startServer();
+
+module.exports = { startServer, atomicWriteSync, readJson };

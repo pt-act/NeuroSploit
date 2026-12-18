@@ -42,6 +42,16 @@ pub struct AssetNode {
     pub exploration_count: u32,
     /// How many findings are associated.
     pub finding_count: u32,
+    /// How interesting this asset is, independent of whether it was tested.
+    ///
+    /// Kept apart from `exploration_count` deliberately. That counter means
+    /// "already explored" — [`AssetGraph::untested`] and
+    /// [`AssetGraph::coverage`] both read it that way — so raising it to
+    /// signal interest retires the asset instead of promoting it, which is
+    /// exactly what `enrich_after_finding` used to do to every neighbour of
+    /// a finding.
+    #[serde(default)]
+    pub priority: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -107,6 +117,7 @@ impl AssetGraph {
             discovered_at: now(),
             exploration_count: 0,
             finding_count: 0,
+            priority: 0,
         };
         self.index.insert(dedup_key, self.nodes.len());
         self.nodes.push(node);
@@ -395,7 +406,7 @@ impl ExplorationGraph {
         if !pending.is_empty() {
             s.push_str(&format!("  Pending intents: {}\n", pending.len()));
             for p in pending.iter().take(10) {
-                s.push_str(&format!("    - {}\n", &p.content[..p.content.len().min(100)]));
+                s.push_str(&format!("    - {}\n", crate::limits::head(&p.content, 100)));
             }
         }
 
@@ -403,7 +414,7 @@ impl ExplorationGraph {
         if !hints.is_empty() {
             s.push_str(&format!("  Unactioned hints: {}\n", hints.len()));
             for h in hints.iter().take(5) {
-                s.push_str(&format!("    - {}\n", &h.content[..h.content.len().min(100)]));
+                s.push_str(&format!("    - {}\n", crate::limits::head(&h.content, 100)));
             }
         }
 
@@ -604,6 +615,19 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_summary_cuts_an_intent_without_splitting_a_character() {
+        // Intents are model text, and model text is full of em dashes. The
+        // summary keeps 100 bytes of each; slide the dash across that cut.
+        for pad in 95..=100 {
+            let mut eg = ExplorationGraph::new();
+            let goal = eg.add_goal("goal", "planner");
+            let intent = format!("{}— {}", "a".repeat(pad), "b".repeat(20));
+            eg.add_intent(&intent, &goal, "agent");
+            assert!(eg.prompt_summary().contains(&"a".repeat(pad)), "pad {pad}");
+        }
+    }
 
     #[test]
     fn test_asset_dedup() {

@@ -8,10 +8,79 @@ Backend: `web/server.js` (Node, zero external dependencies). It does three thing
    for every exploitation run and for the REPL — the web UI never reimplements harness logic,
    it only drives the real CLI and parses its stdout.
 
-Base URL: `http://localhost:4173` (override with `PORT` or `NEUROSPLOIT_WEB_PORT`).
+Base URL: `http://127.0.0.1:4173` (override the port with `PORT` or `NEUROSPLOIT_WEB_PORT`).
 
-All responses are JSON unless noted. All endpoints are same-origin; there is no auth layer —
-run this only on a trusted machine/network, same trust model as the CLI itself.
+All responses are JSON unless noted. JWT authentication is required by default, including for
+streams and metadata. Only `GET /api/auth/status` and `POST /api/auth/login` are public unless the
+[local development opt-out](./README.md#console-authentication) is active. Account management
+always requires a session. After password login, send the issued JWT as `Authorization: Bearer …`
+or the `ns_token` cookie. The same-origin browser uses the cookie for both fetch and `EventSource`.
+
+## Authentication
+
+| Method and path | Behavior |
+|---|---|
+| `GET /api/auth/status` | Public version and sign-in setup status (`enabled`, `configured`, `hasUsers`, `no_users`, `first_login`); no server paths. |
+| `POST /api/auth/login` | JSON `{username, password}`. Returns a JWT in `token` and sets `ns_token`. Bad credentials return `401`; the sixth and later failures in the rate window are delayed. A socket peer gets at most 10 login attempts per minute before `429`. |
+| `POST /api/auth/verify` | Reports the current account for a valid session. |
+| `POST /api/auth/register` | Administrator session required. JSON `{username, password}` creates an operator, never another administrator. |
+| `POST /api/auth/change-password` | JSON `{currentPassword, newPassword}` for the signed-in account. Revokes its previous sessions and issues new credentials. |
+| `POST /api/auth/logout` | Revokes all sessions for the signed-in account and clears the cookie. |
+
+JWTs last 24 hours. `ns_token` is `HttpOnly`, `SameSite=Strict`, scoped to `/`, and `Secure`
+on HTTPS (see [TLS proxy setup](./README.md#console-authentication)). Password changes and logout
+also close open authenticated streams for that account. To keep sessions across a server restart,
+retain the same signing key and account store.
+
+---
+
+## Request policy
+
+Every `/api` request passes the same checks before the router runs:
+
+- **Host allowlist** — the `Host` header must name a loopback host or an entry in
+  `NEUROSPLOIT_WEB_TRUSTED_HOSTS` (comma-separated hostnames, optionally `host:port`; `*` is
+  refused), otherwise `403`. A request without a `Host` header is allowed. This is what stops DNS
+  rebinding: a forged `Host: evil.example` is refused even when it resolves to the console.
+- **Origin allowlist** — `POST`/`PUT`/`DELETE` carrying an `Origin` must present one that is
+  same-origin or listed in `NEUROSPLOIT_WEB_TRUSTED_HOSTS`, otherwise `403`. Requests without an
+  `Origin` (curl, CLI, `Bearer` clients) are allowed.
+- **Rate limits** — token bucket per session (or peer when unauthenticated), per minute:
+  launches (`POST /api/exploit`, `POST /api/repl`) 6; stdin (`…/input`) 120 (body ≤ 64 KB, else
+  `413`); key verify/detect, leads and re-tests 10; everything else 300. Login is throttled
+  separately at 10/min per socket peer. Over the limit returns `429` with `Retry-After`.
+- **JSON body policy** — `POST`/`PUT`/`DELETE` requests that carry a body must send
+  `Content-Type: application/json`, otherwise `415`. Bodyless requests are fine. Uploads
+  (`POST /api/upload`, `POST /api/authorization/letter`) keep their raw body policy.
+- **Security headers** — all responses set `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a Content Security Policy; `/api`
+  responses are `Cache-Control: no-store`.
+
+Status codes: `401` without a valid session, `403` for cross-origin, disallowed `Host` or a role
+that may not perform the action, `415` for a non-JSON body, `429` over the rate limit.
+
+### Roles and tiers
+
+Every route is classified `R` (read), `W` (launch/drive) or `D` (destructive / secret-write):
+`viewer` may only `R`, `operator` may `R+W`, `admin` may `R+W+D`. Non-GET routes default to `W`;
+stdin input is `W`; bulk delete (`DELETE /api/runs`) is `D` and additionally requires the body
+`{"confirm":"DELETE ALL"}` or it returns `400`.
+
+### Secrets and redaction
+
+`GET /api/config/integrations` and `GET /api/config/vault` return masked sentinels
+(`{"__masked__":true,"preview":"…st4"}`) instead of stored secrets. Append `?reveal=1` to read
+the stored values — that requires tier `D` (admin), otherwise `403`. A `PUT` that sends the
+sentinel object back keeps the stored value (round-trip safe); a sentinel with no stored value is
+dropped.
+
+### Idempotent launches
+
+`POST /api/exploit` accepts an `Idempotency-Key` header (the SPA sends one). The first request
+spawns the job and its response is replayed for 24 hours for the same key — re-POSTs never spawn
+a second job. Reusing a key with a different body returns `422`. Without a key, a second launch
+of the same `(mode, target)` while the first is still running returns `409` with
+`{"error":"already running","id": …}` — attach to that job instead of starting another.
 
 ---
 
@@ -19,7 +88,9 @@ run this only on a trusted machine/network, same trust model as the CLI itself.
 
 ### `GET /api/meta`
 
-Server/version info.
+Requires a session by default. `root` and `binary` are returned only to loopback socket peers;
+other signed-in peers get only `version`. Forwarding headers do not affect this check. For an
+unauthenticated version check, use `GET /api/auth/status`.
 
 ```json
 { "version": "4.2.0", "binary": "/opt/neurosploit-rs/neurosploit-rs/target/release/neurosploit", "root": "/opt/neurosploit-rs" }
@@ -279,12 +350,17 @@ or rename any field:
 
 ```bash
 cd neurosploit-rs && cargo build --release   # once, or after a harness change
-node web/server.js                            # http://localhost:4173
+node web/server.js                            # http://127.0.0.1:4173
 ```
 
 `PORT` (or `NEUROSPLOIT_WEB_PORT`) overrides the port. The server auto-locates the compiled binary
 under `neurosploit-rs/target/{release,debug}/neurosploit` relative to the repo root; if neither
 exists, `/api/exploit` and `/api/repl` return a 500 with a build hint.
+
+`NEUROSPLOIT_WEB_HOST` overrides the loopback bind. The startup banner reports the address and port
+actually bound, and a non-loopback bind warns with the active auth mode. The application image
+listens internally on `0.0.0.0:8787`; Compose still publishes on `127.0.0.1` unless `NS_BIND_ADDR`
+is set separately.
 
 ## Attack graph, traffic, traces, re-test
 

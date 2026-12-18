@@ -82,6 +82,8 @@ fn known_model(provider: &str) -> Option<&'static str> {
         "deepseek" => Some("deepseek-chat"),
         "openai" => Some("gpt-4o"),
         "orcarouter" => Some("orcarouter/auto"),
+        "bf16" => Some("bf16/auto"),
+        "nodecode" => Some("nodecode-cyber-v1"),
         _ => None,
     }
 }
@@ -106,11 +108,14 @@ pub fn pick_models() -> Vec<String> {
         "together",
         "openrouter",
         "orcarouter",
+        "aimlapi",
+        "bf16",
         "opencode",
         "nous",
         "azure",
         "bedrock",
         "venice",
+        "nodecode",
         "zai",
     ];
     let mut out = Vec::new();
@@ -137,10 +142,11 @@ pub fn pick_models() -> Vec<String> {
 }
 
 pub fn tools_available() -> bool {
-    // Real pentest tooling only — curl/python are on almost every box and would
-    // make the tool loop turn on everywhere; require a security tool instead.
+    // Real pentest tooling or standard HTTP/scripting runners — agentic_tools
+    // and the toolbox also work with curl/python3 when specialized scanners
+    // are not installed.
     [
-        "nmap", "rustscan", "nuclei", "httpx", "ffuf", "netexec", "nxc",
+        "nmap", "rustscan", "nuclei", "httpx", "ffuf", "netexec", "nxc", "curl", "python3",
     ]
     .iter()
     .any(|b| which(b))
@@ -183,9 +189,10 @@ pub fn apply_early() {
     }
     if tools_available() {
         set_env_once("NEUROSPLOIT_TOOLS", "1", "toolbox doctrine");
-        set_env_once("NEUROSPLOIT_AGENT_TOOLS", "1", "agent tool loop");
     }
+    set_env_once("NEUROSPLOIT_AGENT_TOOLS", "1", "agent tool loop");
     set_env_once("NEUROSPLOIT_ECONOMY", "1", "credential economy");
+    set_env_once("NEUROSPLOIT_CHECKPOINTS", "record", "audit checkpoints (record)");
 }
 
 /// Apply auto decisions to a run, in place. Best-effort: any failed detection
@@ -215,12 +222,13 @@ pub fn apply(cfg: &mut RunConfig, mcp: &mut bool, reactive_default: bool) {
     }
     if tools_available() {
         set_env_once("NEUROSPLOIT_TOOLS", "1", "toolbox doctrine");
-        set_env_once("NEUROSPLOIT_AGENT_TOOLS", "1", "agent tool loop");
-        if cfg.reactive {
-            set_env_once("NEUROSPLOIT_WORKER_TOOLS", "1", "worker tool loop");
-        }
+    }
+    set_env_once("NEUROSPLOIT_AGENT_TOOLS", "1", "agent tool loop");
+    if cfg.reactive {
+        set_env_once("NEUROSPLOIT_WORKER_TOOLS", "1", "worker tool loop");
     }
     set_env_once("NEUROSPLOIT_ECONOMY", "1", "credential economy");
+    set_env_once("NEUROSPLOIT_CHECKPOINTS", "record", "audit checkpoints (record)");
 
     // Safe operational defaults — these never change authorization and never
     // mutate the target: re-check each PoC, drop the attribution header, and

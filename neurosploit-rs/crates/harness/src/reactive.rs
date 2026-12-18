@@ -78,6 +78,9 @@ pub struct ReactiveConfig {
     /// Run directory, for the step-level worker activity store (`<workdir>/activity`).
     pub workdir: Option<PathBuf>,
     pub planner: PlannerConfig,
+    /// Engagement profile driving worker roles/catalog: `run` (web), `host`/`network`,
+    /// `ad`. `None` behaves as `run`.
+    pub profile: Option<String>,
 }
 
 impl ReactiveConfig {
@@ -89,6 +92,7 @@ impl ReactiveConfig {
             max_total_intents: 200, max_failures_per_target: 3, state_dir: None,
             workdir: None,
             planner: PlannerConfig::default(),
+            profile: None,
         }
     }
 }
@@ -312,8 +316,56 @@ async fn planner_loop(s: Arc<Shared>, cfg: Arc<ReactiveConfig>) -> EndReason {
         }
         last_signature = sig;
 
-        let intents = { let g = s.graph.lock().unwrap(); planner.wake(&g, &adaptive) };
+        let mut intents = { let g = s.graph.lock().unwrap(); planner.wake(&g, &adaptive) };
         s.counters.lock().unwrap().rounds += 1;
+
+        // AD recipe chain: in an Active Directory engagement the recipe owns
+        // the ordered path (credential validation → roast → enumerate → ADCS →
+        // privilege), so each runnable step becomes a Chain intent. Targets
+        // carry a step suffix because the queue dedupes by action|target.
+        if cfg.profile.as_deref() == Some("ad") {
+            let facts: Vec<String> = {
+                let g = s.graph.lock().unwrap();
+                let mut f: Vec<String> = g
+                    .exploration
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n.kind, ExplorationKind::Fact | ExplorationKind::Finding))
+                    .map(|n| n.content.clone())
+                    .collect();
+                f.extend(crate::ad_recipe::facts_from_run(
+                    cfg.workdir.as_deref().and_then(|p| p.to_str()),
+                ));
+                f
+            };
+            let round = s.counters.lock().unwrap().rounds;
+            for step in crate::ad_recipe::plan(&facts) {
+                let target = format!("{}#ad:{}", cfg.target, step.id);
+                if intents.iter().any(|i| i.action == IntentAction::Chain && i.target == target) {
+                    continue;
+                }
+                intents.push(PlannerIntent {
+                    id: format!("ad-{round}-{}", step.id),
+                    action: IntentAction::Chain,
+                    target,
+                    agent_hint: String::new(),
+                    priority: if step.high_impact { 9 } else { 6 },
+                    rationale: format!(
+                        "AD recipe step '{}': {}{}",
+                        step.name,
+                        step.rationale,
+                        if step.tool_hint.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (tool: {})", step.tool_hint)
+                        }
+                    ),
+                    depends_on: vec![],
+                    asset_id: None,
+                });
+            }
+        }
+        let intents = intents;
         {
             let mut q = s.queue.lock().unwrap();
             let mut c = s.counters.lock().unwrap();
@@ -418,7 +470,25 @@ async fn worker_loop(name: String, s: Arc<Shared>, cfg: Arc<ReactiveConfig>, exe
             let goal = goal_id(&mut g, &cfg.target);
             let id = g.exploration.add_intent(&format!("{:?} {}", intent.action, intent.target), &goal, &name);
             g.exploration.set_status(&id, ExplorationStatus::InProgress);
-            if let Some(a) = &intent.asset_id { g.exploration.anchor(&id, a, AnchorDirection::Targets); }
+            if let Some(a) = &intent.asset_id {
+                g.exploration.anchor(&id, a, AnchorDirection::Targets);
+                // Dispatching an intent against an asset IS an exploration of
+                // it, and until now nothing in this engine said so: every
+                // asset stayed at exploration_count == 0 for the whole run.
+                // Two things depended on that counter and both were broken by
+                // its silence. `AssetGraph::coverage` reported 0% explored
+                // forever, so coverage kept re-proposing endpoints it had
+                // already sent a worker to -- that is why one run put five
+                // workers on the same `/api`. And `attack_intents` promotes
+                // only what was looked at, so with the counter frozen at zero
+                // the attack ladder had no first rung and never fired.
+                // `DualGraph::target_asset` does exactly this pairing; it has
+                // no production caller, so do it here where intents are
+                // actually dispatched.
+                if let Some(node) = g.assets.nodes.iter_mut().find(|n| n.id == *a) {
+                    node.exploration_count += 1;
+                }
+            }
             id
         };
 
@@ -573,6 +643,35 @@ mod tests {
         assert!(rep.done >= 1 && rep.planner_rounds >= 1);
         assert!(g.exploration.nodes.iter().any(|n| n.kind == ExplorationKind::Negative));
         assert!(g.exploration.nodes.iter().any(|n| n.kind == ExplorationKind::Intent && n.status == ExplorationStatus::Completed));
+    }
+
+    #[tokio::test]
+    async fn an_intent_against_an_asset_counts_as_exploring_it() {
+        let cfg = fast("t.com");
+        let h = prepare(&cfg, graph_with_assets(4), None);
+        let (_rep, g) = tokio::time::timeout(Duration::from_secs(20), run(cfg, h, ok_exec()))
+            .await.expect("no hang");
+        let explored = g.assets.nodes.iter().filter(|a| a.exploration_count > 0).count();
+        assert!(explored >= 1, "a dispatched intent must mark its asset explored, got {explored}");
+        assert!(g.assets.coverage() > 0.0, "coverage cannot read 0% after work was done");
+        assert!(g.assets.untested().len() < 4, "explored assets must leave the untested list");
+    }
+
+    #[tokio::test]
+    async fn looking_at_an_asset_leads_to_attacking_it() {
+        // The ladder the planner is supposed to climb: coverage sends a probe
+        // at an untouched endpoint, that dispatch records the exploration, and
+        // the next wake promotes the same endpoint to an attack. With the
+        // exploration never recorded the first rung was missing and no attack
+        // was ever planned, however long the run went on.
+        let cfg = fast("t.com");
+        let h = prepare(&cfg, graph_with_assets(4), None);
+        let (_rep, g) = tokio::time::timeout(Duration::from_secs(20), run(cfg, h, ok_exec()))
+            .await.expect("no hang");
+        let attacks = g.exploration.nodes.iter()
+            .filter(|n| n.kind == ExplorationKind::Intent && n.content.starts_with("Exploit "))
+            .count();
+        assert!(attacks >= 1, "a probed endpoint must become an attack, planned 0");
     }
 
     #[tokio::test]

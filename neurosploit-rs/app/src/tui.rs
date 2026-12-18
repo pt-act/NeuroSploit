@@ -66,7 +66,7 @@ impl Ui {
         else if low.starts_with("exploit") || low.contains("launching agent") || low.starts_with("analyze") { self.phase = "🧪 exploiting".into(); }
         else if low.starts_with("vote") || low.contains("validating") { self.phase = "✓ validating".into(); }
         else if low.starts_with("chain") { self.phase = "🔗 chaining".into(); }
-        else if low.contains("phase complete") || low.contains("validated finding(s)") { self.phase = "✓ complete".into(); }
+        else if low.contains("phase complete") || low.contains("✓ complete") { self.phase = "✓ complete".into(); }
 
         // live findings
         if let Some(rest) = line.strip_prefix("finding: ") {
@@ -159,14 +159,18 @@ pub async fn run(base: &Path, mut cfg: RunConfig, mcp: bool, mode: Mode) -> anyh
     let mut ui = Ui::new(&target_s, &models, mode_s);
 
     let mut task = tokio::spawn(async move {
+        let reactive_host = cfg.reactive
+            && !cfg.profile.as_deref().is_some_and(|p| p.starts_with("cloud"));
         match mode {
             Mode::White => harness::run_whitebox(cfg, &lib, &pool, tx).await,
             Mode::Grey => harness::run_greybox(cfg, &lib, &pool, tx).await,
+            Mode::Host if reactive_host => harness::run_reactive(cfg, &lib, &pool, tx).await,
             Mode::Host => harness::run_host(cfg, &lib, &pool, tx).await,
             Mode::Ai => harness::pipeline::run_ai(cfg, &lib, &pool, tx).await,
             Mode::Skills => harness::pipeline::run_skills_audit(cfg, &lib, &pool, tx).await,
             Mode::Mobile => harness::run_mobile(cfg, &lib, &pool, tx).await,
             Mode::Container => harness::run_container(cfg, &lib, &pool, tx).await,
+            Mode::Black if cfg.reactive => harness::run_reactive(cfg, &lib, &pool, tx).await,
             Mode::Black => harness::run(cfg, &lib, &pool, tx).await,
         }
     });
@@ -217,7 +221,7 @@ pub async fn run(base: &Path, mut cfg: RunConfig, mcp: bool, mode: Mode) -> anyh
     // generate report unless discarded; print a plain summary after leaving the TUI
     if let Ok(p) = harness::report::typst_report(&out.target, &out.findings, &workdir) { println!("  report → {}", p.display()) }
     crate::write_status_pub(&workdir, if cancel.load(Ordering::Relaxed) { "stopped" } else { "complete" }, "");
-    println!("  ✓ {} validated finding(s) · {}", out.findings.len(), workdir.display());
+    println!("  ✓ COMPLETE — {} · {}", crate::findings_summary(&out.findings), workdir.display());
     Ok(())
 }
 

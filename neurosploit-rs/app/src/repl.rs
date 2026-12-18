@@ -78,7 +78,7 @@ impl RunLive {
         else if low.starts_with("exploit") || low.starts_with("test ") || low.contains("launching agent") { self.phase = "exploiting".into(); }
         else if low.starts_with("vote") || low.contains("validating") { self.phase = "validating".into(); }
         else if low.starts_with("chain") { self.phase = "chaining".into(); }
-        else if low.contains("phase complete") || low.contains("validated finding(s)") { self.phase = "complete".into(); }
+        else if low.contains("phase complete") || low.contains("✓ complete") { self.phase = "complete".into(); }
         // count completed agents (each emits "... via <model> → N candidate(s)")
         if low.contains("candidate(s)") && (low.starts_with("exploit ") || low.starts_with("test ") || low.starts_with("analyze ") || low.starts_with("review ")) {
             self.agents_done += 1;
@@ -480,6 +480,7 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
     println!("  Type \x1b[36m/help\x1b[0m to start, \x1b[36m/run\x1b[0m to launch, \x1b[36m/quit\x1b[0m to exit. (↑/↓ recalls commands)");
     println!("  \x1b[2mOr just describe it in any language:\x1b[0m \x1b[36mtest https://shop.com with opus, focus on SQLi, run\x1b[0m\n");
 
+    harness::state::sweep_orphan_tmp(&proj_dir());
     let mut s = Session::default();
     let resumed = load_session(&mut s);
     // Shared so a background run's forwarder task can append to it.
@@ -2167,7 +2168,7 @@ async fn start_background(base: &Path, s: &Session, reader: &mut Reader,
             let mut h = hist2.lock().unwrap();
             let id = h.len() + 1;
             h.push(RunRecord { id, mode: mode_s.into(), target, workdir: workdir.display().to_string(), findings: findings.clone() });
-            if let Ok(j) = serde_json::to_string_pretty(&*h) { std::fs::write(proj_dir().join("runs.json"), j).ok(); }
+            if let Ok(j) = serde_json::to_string_pretty(&*h) { harness::state::write_atomic(&proj_dir().join("runs.json"), j.as_bytes()).ok(); }
             id
         };
         clear_checkpoint(); // run is now a completed RunRecord
@@ -2380,23 +2381,27 @@ pub(crate) fn proj_dir() -> std::path::PathBuf {
 }
 fn runs_path(_base: &Path) -> std::path::PathBuf { proj_dir().join("runs.json") }
 fn load_runs(_base: &Path) -> Vec<RunRecord> {
-    std::fs::read_to_string(runs_path(_base)).ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    match harness::state::load_json(&runs_path(_base)) {
+        harness::state::Load::Value(h) => h,
+        _ => Vec::default(),
+    }
 }
 fn save_runs(_base: &Path, history: &[RunRecord]) {
     let p = runs_path(_base);
-    if let Ok(j) = serde_json::to_string_pretty(history) { std::fs::write(p, j).ok(); }
+    if let Ok(j) = serde_json::to_string_pretty(history) { harness::state::write_atomic(&p, j.as_bytes()).ok(); }
 }
 
 /// Live-run checkpoint file (one in-flight run at a time).
 fn checkpoint_path() -> std::path::PathBuf { proj_dir().join("active_run.json") }
 fn save_checkpoint(c: &LiveCheckpoint) {
-    if let Ok(j) = serde_json::to_string_pretty(c) { std::fs::write(checkpoint_path(), j).ok(); }
+    if let Ok(j) = serde_json::to_string_pretty(c) { harness::state::write_atomic(&checkpoint_path(), j.as_bytes()).ok(); }
 }
-fn clear_checkpoint() { std::fs::remove_file(checkpoint_path()).ok(); }
+fn clear_checkpoint() { harness::state::remove_state(&checkpoint_path()); }
 fn load_checkpoint() -> Option<LiveCheckpoint> {
-    std::fs::read_to_string(checkpoint_path()).ok().and_then(|t| serde_json::from_str(&t).ok())
+    match harness::state::load_json(&checkpoint_path()) {
+        harness::state::Load::Value(c) => Some(c),
+        _ => None,
+    }
 }
 
 /// Persistable snapshot of the session config (resume across restarts).
@@ -2443,11 +2448,13 @@ fn save_session(s: &Session) {
         scope_observe: s.policy.soft.observe_only.iter().map(|p| p.as_text()).collect(),
         soft: Some(s.policy.soft.clone()),
     };
-    if let Ok(j) = serde_json::to_string_pretty(&snap) { std::fs::write(session_path(), j).ok(); }
+    if let Ok(j) = serde_json::to_string_pretty(&snap) { harness::state::write_atomic(&session_path(), j.as_bytes()).ok(); }
 }
 fn load_session(s: &mut Session) -> bool {
-    let Ok(txt) = std::fs::read_to_string(session_path()) else { return false };
-    let Ok(snap) = serde_json::from_str::<Snapshot>(&txt) else { return false };
+    let snap = match harness::state::load_json::<Snapshot>(&session_path()) {
+        harness::state::Load::Value(snap) => snap,
+        _ => return false,
+    };
     if !snap.models.is_empty() { s.models = snap.models; }
     s.subscription = snap.subscription; s.mcp = snap.mcp;
     if snap.vote_n > 0 { s.vote_n = snap.vote_n; }
@@ -2491,7 +2498,7 @@ fn list_runs(history: &[RunRecord]) {
 fn results(history: &[RunRecord], arg: &str) {
     let Some(r) = pick(history, arg) else { return };
     println!("  ── run #{} ({}) — {} ──", r.id, r.mode, r.target);
-    if r.findings.is_empty() { println!("  (no validated findings)"); return; }
+    if r.findings.is_empty() { println!("  (no findings)"); return; }
     let mut f = r.findings.clone();
     f.sort_by_key(|x| match x.severity.as_str() { "Critical" => 0, "High" => 1, "Medium" => 2, "Low" => 3, _ => 4 });
     for x in &f {
