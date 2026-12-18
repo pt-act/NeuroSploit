@@ -17,6 +17,9 @@ const fixtureServer = path.join(fixtureWeb, 'server.js');
 const fixtureAuth = path.join(fixtureRoot, '.neurosploit', 'auth-users.json');
 fs.mkdirSync(fixtureWeb);
 fs.copyFileSync(path.join(__dirname, '..', 'server.js'), fixtureServer);
+for (const file of ['keypool.js', 'keypool-schema.js', 'keypool-store.js', 'keypool-health.js']) {
+  fs.copyFileSync(path.join(__dirname, '..', file), path.join(fixtureWeb, file));
+}
 const account = { username: randomUUID(), password: randomBytes(32).toString('base64url') };
 const salt = randomBytes(16);
 fs.mkdirSync(path.dirname(fixtureAuth), { mode: 0o700 });

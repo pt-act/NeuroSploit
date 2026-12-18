@@ -25,7 +25,7 @@ function fixture(t, overrides = {}) {
   const serverFile = path.join(root, 'web', 'server.js');
   const configDir = path.join(root, '.neurosploit');
   fs.mkdirSync(path.join(root, 'web', 'public'), { recursive: true });
-  for (const file of ['server.js', 'public/index.html', 'public/login.html']) {
+  for (const file of ['server.js', 'keypool.js', 'keypool-schema.js', 'keypool-store.js', 'keypool-health.js', 'public/index.html', 'public/login.html']) {
     fs.copyFileSync(path.join(web, file), path.join(root, 'web', file));
   }
   const accounts = {

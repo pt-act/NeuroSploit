@@ -123,7 +123,7 @@ pub fn pick_models() -> Vec<String> {
         if !priority.contains(&p.key) {
             continue;
         }
-        let has_key = env_set(p.env_key) || (p.key == "gemini" && env_set("GOOGLE_API_KEY"));
+        let has_key = crate::models::key_available(&p);
         if !has_key {
             continue;
         }

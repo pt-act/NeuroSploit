@@ -12,6 +12,9 @@ function fixture(t) {
   const serverFile = path.join(root, 'web', 'server.js');
   fs.mkdirSync(path.join(root, 'web'), { recursive: true });
   fs.copyFileSync(path.join(web, 'server.js'), serverFile);
+  for (const file of ['keypool.js', 'keypool-schema.js', 'keypool-store.js', 'keypool-health.js']) {
+    fs.copyFileSync(path.join(web, file), path.join(root, 'web', file));
+  }
   const api = require(serverFile);
   t.after(() => {
     delete require.cache[serverFile];

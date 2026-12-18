@@ -1813,9 +1813,14 @@ fn write_meta(cfg: &RunConfig, p: &crate::probe::Probe, asset: &str) {
     if let Some(eng) = &cfg.engagement {
         meta["engagement"] = serde_json::json!(eng);
     }
-    if let Ok(j) = serde_json::to_string_pretty(&meta) {
-        let _ = std::fs::write(format!("{}/meta.json", dir.trim_end_matches('/')), j);
-    }
+    // Mirrors the authoritative status.json counter (SEC-025b) — built under
+    // the counter's persist lock so this rewrite can never wipe the mirror.
+    let path = std::path::PathBuf::from(format!("{}/meta.json", dir.trim_end_matches('/')));
+    let mut meta = meta;
+    let _ = crate::keyrotation::write_json_with_count(&path, |key_rotations| {
+        meta["key_rotations"] = serde_json::json!(key_rotations);
+        serde_json::to_string_pretty(&meta).unwrap_or_default().into_bytes()
+    });
 }
 
 /// Black-box web engagement: recon → parallel exploit → N-model vote → report.

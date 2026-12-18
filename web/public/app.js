@@ -31,6 +31,7 @@ const state = {
   expandedCats: new Set(),
   providers: [],
   auth: { header: '', roles: [] },
+  role: null,
   credsPath: '',
   collectionPath: '',
   collectionData: '',
@@ -4962,6 +4963,8 @@ async function boot() {
   }
   // Each boot step is independent: a single failing endpoint must never stop
   // the poll loop or the interrupted-job recovery from starting.
+  await api('/api/auth/verify').then((r) => { state.role = r?.role || null; }).catch(() => {});
+  setInterval(() => updateKeyCountdowns(), 1000);
   await Promise.all([loadAgents().catch(() => {}), loadProviders().catch(() => {})]);
   await refreshRuns().catch(() => {});
   await tryResumeActiveJob().catch(() => false); // survive an F5 while watching a live run
@@ -8193,7 +8196,56 @@ renderDetailCoverage = function (detail) {
 // ===========================================================================
 // One AI key. Paste it, the backend detects the provider, the console picks a
 // model it can run. Per-provider setup stays reachable but out of the way.
+// Saved entries (SEC-025c key-pool UI) show masked previews and per-key
+// health; every entry action is one plain button whose failure is a toast.
 // ===========================================================================
+
+// Entry health → a plain label: a live countdown while cooling, a badge after
+// an auth failure, "ready" otherwise.
+function keyHealthHtml(entry) {
+  const h = entry.health || { state: 'healthy', cooldownUntil: null };
+  if (h.state === 'cooling') {
+    return `<span class="key-health cooling">cooling · <span class="key-cd" data-cd-until="${esc(h.cooldownUntil || '')}">—</span></span>`;
+  }
+  if (h.state === 'auth_failed') return '<span class="key-health auth-failed">auth failed</span>';
+  return '<span class="key-health ready">ready</span>';
+}
+
+// One saved entry: masked preview (+ label), health, and the entry actions.
+// Reveal renders only for admins — the server tier-D check enforces it anyway.
+function keyEntryRowHtml(provider, entry) {
+  const h = entry.health || { state: 'healthy' };
+  const act = (name, text) =>
+    `<button class="btn btn-ghost btn-sm" data-eact="${name}" data-eprovider="${esc(provider)}" data-eid="${esc(entry.id)}">${text}</button>`;
+  return `<div class="key-entry" data-eid="${esc(entry.id)}">
+    <span class="key-preview">${esc(entry.preview)}${entry.label ? ` <span class="key-elabel">${esc(entry.label)}</span>` : ''}</span>
+    ${keyHealthHtml(entry)}
+    <span class="key-eact">
+      ${act('verify', 'Verify')}${act('cooldown', 'Cooldown')}
+      ${h.state !== 'healthy' ? act('healthy', 'Mark healthy') : ''}
+      ${state.role === 'admin' ? act('reveal', 'Reveal') : ''}
+      ${act('remove', 'Remove')}
+    </span>
+    <span class="key-verify" data-verify="${esc(entry.id)}"></span>
+  </div>`;
+}
+
+// Live countdown labels for every visible cooling entry (1s tick from boot).
+function updateKeyCountdowns(root = document) {
+  for (const span of $$('.key-cd[data-cd-until]', root)) {
+    const until = Date.parse(span.dataset.cdUntil || '');
+    if (Number.isNaN(until)) { span.textContent = '—'; continue; }
+    const left = Math.max(0, Math.round((until - Date.now()) / 1000));
+    span.textContent = left > 0 ? `${Math.floor(left / 60)}m ${String(left % 60).padStart(2, '0')}s` : 'ready';
+  }
+}
+
+// The sanitized probe answer as a plain status line.
+function probeMessage(out) {
+  if (out.error === 'not probeable') return 'provider cannot be probed';
+  if (out.valid) return 'key verified';
+  return out.reachable ? 'reached provider, key not proven valid' : 'provider unreachable';
+}
 
 // eslint-disable-next-line no-func-assign
 renderKeyList = function renderKeyListSimple() {
@@ -8201,12 +8253,14 @@ renderKeyList = function renderKeyListSimple() {
   if (!body) return;
   const setKeys = state.keys.filter((k) => k.set);
   const label = (k) => state.providers.find((p) => p.key === k)?.label || k;
-  const connected = setKeys.length ? setKeys.map((k) => `
-    <div class="key-row set">
+  const connected = setKeys.length ? setKeys.map((k) => {
+    const entries = (k.entries || []).map((e) => keyEntryRowHtml(k.provider, e)).join('');
+    return `<div class="key-row set">
       <span class="key-dot"></span>
       <div class="key-name"><b>${esc(label(k.provider))}</b><span>Connected</span></div>
       <button class="btn btn-ghost btn-sm" data-sdel="${esc(k.provider)}">Remove</button>
-    </div>`).join('') : '<div class="key-empty">No AI key yet.</div>';
+    </div>${entries ? `<div class="key-entries">${entries}</div>` : ''}`;
+  }).join('') : '<div class="key-empty">No AI key yet.</div>';
   const others = state.providers.filter((p) => !setKeys.some((k) => k.provider === p.key));
   body.innerHTML = `<div class="key-list">${connected}</div>
     <details class="key-manual">
@@ -8226,10 +8280,55 @@ renderKeyList = function renderKeyListSimple() {
       syncAiSummary();
     } catch (e) { toast(e.message, 'error'); }
   }));
+  // Entry actions: verify (read-only probe), cooldown / mark healthy (operator
+  // health), reveal (admin, server-enforced), remove (tombstone). A denied or
+  // failed action fails plain — one toast with the server's error, nothing more.
+  for (const btn of $$('[data-eact]', body)) {
+    btn.addEventListener('click', async () => {
+      const { eact: act, eprovider: provider, eid: id } = btn.dataset;
+      const base = `/api/keys/${encodeURIComponent(provider)}/entries/${encodeURIComponent(id)}`;
+      try {
+        if (act === 'verify') {
+          const slot = $(`[data-verify="${id}"]`, body);
+          if (slot) { slot.className = 'key-verify checking'; slot.textContent = 'Checking…'; }
+          const out = await api(`${base}/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          if (slot) { slot.className = `key-verify ${out.valid ? 'ok' : 'bad'}`; slot.textContent = probeMessage(out); }
+          return;
+        }
+        if (act === 'reveal') {
+          const rows = await api('/api/keys?reveal=1');
+          const entry = ((rows || []).find((r) => r.provider === provider)?.entries || []).find((e) => e.id === id);
+          if (!entry?.key) { toast('entry not found', 'error'); return; }
+          const slot = btn.closest('.key-entry')?.querySelector('.key-preview');
+          if (slot) {
+            const was = slot.innerHTML;
+            slot.textContent = entry.key;
+            setTimeout(() => { slot.innerHTML = was; }, 30000);
+          }
+          toast('secret revealed for 30 seconds', 'ok');
+          return;
+        }
+        if (act === 'remove') {
+          await api(base, { method: 'DELETE' });
+          toast('Key removed', 'ok');
+        } else if (act === 'cooldown') {
+          await api(`${base}/cooldown`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          toast('Cooling for 15 minutes', 'ok');
+        } else if (act === 'healthy') {
+          await api(`${base}/healthy`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          toast('Marked healthy', 'ok');
+        }
+        state.keys = await api('/api/keys').catch(() => state.keys);
+        renderKeyList();
+        if (typeof syncAiSummary === 'function') syncAiSummary();
+      } catch (e) { toast(e.message, 'error'); }
+    });
+  }
   $('#btnManualSave', body).addEventListener('click', async () => {
     const v = await saveProviderKey($('#manualProvider').value, $('#manualKey').value.trim());
     if (v) { pickProvider($('#manualProvider')?.value); }
   });
+  updateKeyCountdowns(body);
 };
 
 const _openKeys = openProviderKeysModal;

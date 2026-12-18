@@ -26,6 +26,10 @@ const { pipeline: streamPipeline } = require('node:stream/promises');
 const { EventEmitter } = require('node:events');
 const { StringDecoder } = require('node:string_decoder');
 
+// Versioned key-pool storage — the shared `keys.json` reader/writer (mirror of
+// the Rust `keypool` module). Every key read and mutation goes through it.
+const keypool = require('./keypool');
+
 // ---------------------------------------------------------------------------
 // PostgreSQL (optional — falls back to file storage when unavailable)
 // ---------------------------------------------------------------------------
@@ -213,7 +217,7 @@ const activeChats = new Map();
 function chatAsk(request, onEvent) {
   const p = new Promise((resolve) => {
     if (!BIN) return resolve({ error: 'neurosploit binary not found' });
-    const child = spawn(BIN, ['chat'], { cwd: ROOT, env: { ...process.env, ...envOverrides() } });
+    const child = spawn(BIN, ['chat'], { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides() }) });
     p._child = child;
     let buf = '';
     let stderr = '';
@@ -756,39 +760,93 @@ const PROVIDERS = [
     models: ['qwen2.5-coder-32b-instruct', 'dolphin-2.9-llama3-70b', 'deepseek-r1-distill-qwen-32b', 'llama-3.3-70b-instruct'] },
 ];
 
-const apiKeys = new Map(); // provider key -> secret
+const apiKeys = new Map(); // provider key -> secret (scalar view: first pool entry)
 // Keys in the file for providers this console does not list (the CLI knows
 // more of them). Kept verbatim so saving one key never drops another.
 const extraKeys = new Map();
 const baseUrls = new Map(); // provider key -> custom OpenAI-compatible base URL
-const KEYS_FILE = path.join(CONFIG_DIR, 'keys.json');
 const BASE_URLS_FILE = path.join(CONFIG_DIR, 'base_urls.json');
+
+// Re-derive the scalar views from the shared v2 reader (first entry per
+// provider — the shape older internals read). Pool-aware routes read the
+// pool live instead of these views.
+function refreshKeyViews() {
+  const state = keypool.readKeyPool(CONFIG_DIR);
+  apiKeys.clear();
+  extraKeys.clear();
+  for (const [name, entries] of Object.entries(state.file.providers)) {
+    const first = entries.find((e) => e && e.key);
+    if (!first) continue;
+    if (PROVIDERS.some((p) => p.key === name)) apiKeys.set(name, first.key);
+    else extraKeys.set(name, first.key);
+  }
+  return state;
+}
 
 async function loadKeys() {
   try {
-    const raw = await fsp.readFile(KEYS_FILE, 'utf8');
-    const obj = JSON.parse(raw);
-    for (const [k, v] of Object.entries(obj)) {
-      if (!v) continue;
-      if (PROVIDERS.some(p => p.key === k)) apiKeys.set(k, v);
-      else extraKeys.set(k, v);
-    }
-  } catch { /* first run or corrupted — start empty */ }
+    for (const w of refreshKeyViews().warnings) console.warn(`[keys] ${w}`);
+  } catch { /* first run or lock trouble — start empty */ }
   try {
     const obj = JSON.parse(await fsp.readFile(BASE_URLS_FILE, 'utf8'));
     for (const [k, v] of Object.entries(obj)) if (v) baseUrls.set(k, String(v));
   } catch { /* none saved */ }
 }
 
-async function persistKeys() {
+async function persistBaseUrls() {
   await ensureConfigDir();
-  const obj = {};
-  for (const [k, v] of extraKeys) obj[k] = v;
-  for (const [k, v] of apiKeys) obj[k] = v;
-  await fsp.writeFile(KEYS_FILE, JSON.stringify(obj, null, 2), { mode: 0o600 });
   const urls = {};
   for (const [k, v] of baseUrls) urls[k] = v;
   await fsp.writeFile(BASE_URLS_FILE, JSON.stringify(urls, null, 2), { mode: 0o600 });
+}
+
+// Does a provider have at least one saved pool entry? Falls back to the
+// in-memory scalar view when the pool cannot be read.
+function poolHasKey(provider) {
+  try {
+    return keypool.poolEntries(keypool.readKeyPool(CONFIG_DIR).file, provider).length > 0;
+  } catch {
+    return apiKeys.has(provider) && !!apiKeys.get(provider);
+  }
+}
+
+// The shared reader for route/status use: surfaces the reader's warnings
+// (quarantine, migration, recovery) to the server log. `null` when the pool
+// cannot be read at all.
+function readKeyState() {
+  try {
+    const state = keypool.readKeyPool(CONFIG_DIR);
+    for (const w of state.warnings) console.warn(`[keys] ${w}`);
+    return state;
+  } catch {
+    return null;
+  }
+}
+
+// BIN child-env provenance (SEC-025a): a provider with a saved key pool is
+// resolved through the pool inside the child, so its variable is deleted from
+// the child env after every merge — an inherited (or re-added) scalar must
+// never collapse a pool to one key. Covers built-in env keys, the
+// `GOOGLE_API_KEY` alias for gemini, and the custom derivation
+// `NEUROSPLOIT_CUSTOM_<UPPER_NAME>_API_KEY`. Empty pools and quarantined
+// state keep the inherited env (a quarantine warns). Only web spawns of the
+// harness BIN go through this — MCP and third-party CLI children keep their
+// existing env policy.
+function binChildEnv(env) {
+  const state = readKeyState();
+  if (!state) return env; // pool unreadable: keep the inherited env
+  const out = { ...env };
+  for (const [name, entries] of Object.entries(state.file.providers)) {
+    if (!entries.length) continue;
+    const p = PROVIDERS.find((x) => x.key === name);
+    if (p) {
+      delete out[p.envKey];
+      if (name === 'gemini') delete out.GOOGLE_API_KEY;
+    } else {
+      delete out[`NEUROSPLOIT_CUSTOM_${name.toUpperCase()}_API_KEY`];
+    }
+  }
+  return out;
 }
 
 // A cheap authenticated endpoint per provider, to confirm a key works. GET a
@@ -906,20 +964,147 @@ async function providerModels(provider) {
   }
 }
 
-async function verifyKey(provider, key) {
+// SEC-025c key-pool contract helpers. Provider names follow
+// `custom_providers::sanitize_name` exactly (trim, lowercase, drop everything
+// outside [a-z0-9_-], cap 40 — so a leading `_`/`-` is legal), and every probe
+// outcome maps onto {valid, reachable}: upstream 200 with parseable JSON proves
+// the key, 401/403/429 reached the provider but prove nothing, and
+// 5xx/timeout/network/malformed JSON never got a usable answer. Probing is
+// read-only — no health record is ever touched by it.
+function sanitizeProviderName(raw) {
+  return String(raw ?? '').trim().toLowerCase().split('')
+    .filter((c) => /[a-z0-9_-]/.test(c)).join('').slice(0, 40);
+}
+const ENTRY_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+function hasControl(s) {
+  return /[\u0000-\u001f\u007f]/.test(s);
+}
+// Key: raw string free of CR/LF/control chars, trimmed length 1..4096.
+function cleanKey(raw) {
+  if (typeof raw !== 'string' || hasControl(raw)) return null;
+  const k = raw.trim();
+  return k && k.length <= 4096 ? k : null;
+}
+// Label: raw string free of CR/LF/control chars, trimmed length <= 64;
+// blank means "no label". `null` when invalid (caller 400s on `bad`).
+function cleanLabel(raw, out) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || hasControl(raw)) { out.bad = true; return null; }
+  const l = raw.trim();
+  if (l.length > 64) { out.bad = true; return null; }
+  return l || null;
+}
+function probeResponse(out) {
+  if (out.reason === 'not-probeable') return { valid: false, reachable: false, error: 'not probeable' };
+  return { valid: out.valid, reachable: out.reachable };
+}
+// The legacy SPA fields over the same outcome: ok = valid, message sanitized
+// per outcome — never anything the upstream sent.
+function legacyVerifyFields(out) {
+  const message = out.reason === 'ok' ? 'key verified'
+    : out.reason === 'rejected' ? 'key rejected by provider'
+    : out.reason === 'ratelimited' ? 'provider rate-limited the check; key not proven valid'
+    : out.reason === 'not-probeable' ? 'provider cannot be probed'
+    : 'provider unreachable';
+  return { valid: out.valid, reachable: out.reachable, ok: out.valid, message };
+}
+
+async function probeKey(provider, key) {
   const probe = keyProbe(provider, key);
-  if (!probe) return { ok: null, message: 'saved — this provider is not auto-verifiable here' };
+  if (!probe) return { valid: false, reachable: false, reason: 'not-probeable' };
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
     const r = await fetch(probe.url, { headers: probe.headers, signal: ctrl.signal }).finally(() => clearTimeout(timer));
-    if (r.ok) return { ok: true, message: 'key is valid' };
-    if (r.status === 401 || r.status === 403) return { ok: false, message: `key rejected (HTTP ${r.status})` };
-    if (r.status === 429) return { ok: true, message: 'key valid (rate-limited)' };
-    return { ok: null, message: `saved — provider returned HTTP ${r.status}` };
-  } catch (e) {
-    return { ok: null, message: `saved — could not reach provider (${e.name === 'AbortError' ? 'timeout' : e.message})` };
+    if (r.status === 401 || r.status === 403) return { valid: false, reachable: true, reason: 'rejected' };
+    if (r.status === 429) return { valid: false, reachable: true, reason: 'ratelimited' };
+    if (r.ok) {
+      try { await r.json(); } catch { return { valid: false, reachable: false, reason: 'unreachable' }; }
+      return { valid: true, reachable: true, reason: 'ok' };
+    }
+    return { valid: false, reachable: false, reason: 'unreachable' };
+  } catch {
+    return { valid: false, reachable: false, reason: 'unreachable' };
   }
+}
+
+// A provider the console manages: a built-in, a registered custom provider, or
+// a name that already holds saved pool entries (storage-legal names stay
+// manageable even when the registry lost them).
+async function isKnownProvider(name) {
+  if (PROVIDERS.some((pr) => pr.key === name)) return true;
+  const registry = await readJsonSafe(path.join(ROOT, '.neurosploit', 'custom_providers.json'), {});
+  if (registry && Object.prototype.hasOwnProperty.call(registry, name)) return true;
+  const keyState = readKeyState();
+  return !!keyState && keypool.poolEntries(keyState.file, name).length > 0;
+}
+
+// Masked entry: `{id, preview, label?, health}` — the key never leaves the
+// store except through the tier-D `?reveal=1` handler.
+function maskedEntry(entry, healthMap, reveal) {
+  const rec = healthMap.get(entry.id);
+  const state = rec && rec.state !== 'deleted' ? rec.state : 'healthy';
+  const cooling = state === 'cooling' ? (rec?.cooldownUntil ?? null) : null;
+  const out = {
+    id: entry.id,
+    preview: keypool.preview(entry.key),
+    ...(entry.label ? { label: entry.label } : {}),
+    health: { state, cooldownUntil: cooling, nextAvailable: cooling, failures: rec?.failures ?? 0 },
+  };
+  if (reveal) out.key = entry.key;
+  return out;
+}
+
+// The /api/keys array: one row per built-in provider plus every registered
+// custom provider with a saved pool. SPA `.find`/`.filter` over `provider`/
+// `set` keeps working; rows gain `entries`.
+async function buildKeyRows(reveal) {
+  const keyState = readKeyState();
+  const entriesOf = (name) => (keyState ? keypool.poolEntries(keyState.file, name) : []);
+  const healthMap = keypool.readHealth(CONFIG_DIR, Math.floor(Date.now() / 1000)).entries;
+  const mask = (entries) => entries.map((e) => maskedEntry(e, healthMap, reveal));
+  const rows = PROVIDERS.map((pr) => ({
+    provider: pr.key,
+    set: entriesOf(pr.key).length > 0,
+    entries: mask(entriesOf(pr.key)),
+    ...(baseUrls.has(pr.key) ? { baseUrl: baseUrls.get(pr.key) } : {}),
+  }));
+  const registry = await readJsonSafe(path.join(ROOT, '.neurosploit', 'custom_providers.json'), {});
+  for (const name of Object.keys(registry || {})) {
+    if (PROVIDERS.some((pr) => pr.key === name)) continue;
+    const entries = entriesOf(name);
+    if (!entries.length) continue;
+    rows.push({
+      provider: name,
+      set: true,
+      entries: mask(entries),
+      ...(baseUrls.has(name) ? { baseUrl: baseUrls.get(name) } : {}),
+    });
+  }
+  return rows;
+}
+
+function findPoolEntry(file, provider, id) {
+  return keypool.poolEntries(file, provider).find((e) => e.id === id) || null;
+}
+
+// The CLI's DetectOutcome, field-allowlisted: only the documented shape
+// leaves the server, so no raw upstream body/error can leak through it.
+function sanitizeDetectOutcome(raw) {
+  const row = (r) => ({
+    provider: String(r?.provider ?? ''),
+    label: String(r?.label ?? ''),
+    base_url: String(r?.base_url ?? ''),
+    models: Array.isArray(r?.models) ? r.models.map((m) => String(m)) : [],
+    recommended: r?.recommended == null ? null : String(r.recommended),
+  });
+  return {
+    detected: Array.isArray(raw?.detected) ? raw.detected.map(row) : [],
+    note: String(raw?.note ?? ''),
+    contacted: Array.isArray(raw?.contacted) ? raw.contacted.map((s) => String(s)) : [],
+    candidates: Array.isArray(raw?.candidates) ? raw.candidates.map((s) => String(s)) : [],
+    rejected: Array.isArray(raw?.rejected) ? raw.rejected.map((s) => String(s)) : [],
+  };
 }
 
 function envOverrides() {
@@ -1940,7 +2125,7 @@ async function listTree(abs, rel, depth = 0) {
 function runCli(args, timeoutMs = 0) {
   return new Promise((resolve) => {
     if (!BIN) return resolve({ code: -1, buf: 'neurosploit binary not found — run `cargo build --release` in neurosploit-rs/' });
-    const child = spawn(BIN, args, { cwd: ROOT, env: { ...process.env, ...envOverrides() } });
+    const child = spawn(BIN, args, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides() }) });
     let stdout = '';
     let stderr = '';
     let timer = null;
@@ -2774,7 +2959,7 @@ async function startJob(body) {
   jobs.set(id, job);
 
   const cloudEnv = cloudProv ? await cloudEnvOverrides(cloudProv) : {};
-  const child = spawn(BIN, args, { cwd: ROOT, env: { ...process.env, ...envOverrides(), ...cloudEnv, ...autoOptOutEnv(body) } });
+  const child = spawn(BIN, args, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...cloudEnv, ...autoOptOutEnv(body) }) });
   job.child = child;
   let buf = '';
   const onData = (chunk) => {
@@ -2972,7 +3157,7 @@ async function startJobViaRepl(body) {
   const replMode = body.mode || 'run';
   const argv = [...auth, ...extraReplArgs(body.extraArgs, replMode, auth)];
   job.args = argv;
-  const child = spawn(BIN, argv, { cwd: ROOT, env: { ...process.env, ...envOverrides(), ...(body.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(body.extraArgs, replMode), ...autoOptOutEnv(body) } });
+  const child = spawn(BIN, argv, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...(body.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(body.extraArgs, replMode), ...autoOptOutEnv(body) }) });
   job.child = child;
   let buf = '';
   const onData = (chunk) => {
@@ -3031,7 +3216,7 @@ function relaunchJobViaRepl(job) {
   const resumeMode = launch.mode || 'run';
   const resumeArgv = [...auth, ...extraReplArgs(launch.extraArgs, resumeMode, auth)];
   job.args = resumeArgv;
-  const child = spawn(BIN, resumeArgv, { cwd: ROOT, env: { ...process.env, ...envOverrides(), ...(launch.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(launch.extraArgs, resumeMode), NEUROSPLOIT_AUTO_RESUME: '1', ...autoOptOutEnv(launch) } });
+  const child = spawn(BIN, resumeArgv, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...(launch.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(launch.extraArgs, resumeMode), NEUROSPLOIT_AUTO_RESUME: '1', ...autoOptOutEnv(launch) }) });
   job.child = child;
   let buf = '';
   const onData = (chunk) => {
@@ -3163,7 +3348,7 @@ function startRepl() {
     cwd: ROOT,
     // Without TERM the harness assumes a dumb terminal and drops colour; the
     // browser side is a full xterm, so say so.
-    env: { ...process.env, ...envOverrides(), TERM: 'xterm-256color' },
+    env: binChildEnv({ ...process.env, ...envOverrides(), TERM: 'xterm-256color' }),
   });
   const session = new ReplSession(id, child);
   replSessions.set(id, session);
@@ -3311,7 +3496,7 @@ function detectKeyViaCli({ key, provider, baseUrl, probeAll }) {
     if (provider) args.push('--provider', provider);
     if (baseUrl) args.push('--base-url', baseUrl);
     if (probeAll) args.push('--probe-all');
-    const child = spawn(BIN, args, { cwd: ROOT, env: { ...process.env } });
+    const child = spawn(BIN, args, { cwd: ROOT, env: binChildEnv({ ...process.env }) });
     let out = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('key detection timed out')); }, 45000);
     child.stdout.on('data', (c) => { if (out.length < 2_000_000) out += c; });
@@ -3783,7 +3968,7 @@ const RATE_WINDOW_MS = 60_000;
 const RATE_LIMITS = [
   { name: 'launch', max: 6, match: (m, p) => m === 'POST' && (p === '/api/exploit' || p === '/api/repl') },
   { name: 'stdin', max: 120, match: (m, p) => m === 'POST' && (/^\/api\/exploit\/[^/]+\/input$/.test(p) || /^\/api\/repl\/[^/]+\/input$/.test(p)) },
-  { name: 'heavy', max: 10, match: (m, p) => m !== 'GET' && m !== 'HEAD' && (p === '/api/keys' || /^\/api\/keys\/(verify|detect)$/.test(p) || p.startsWith('/api/leads/') || /\/retests?(?:\/|$)/.test(p)) },
+  { name: 'heavy', max: 10, match: (m, p) => m !== 'GET' && m !== 'HEAD' && (/^\/api\/keys(\/|$)/.test(p) || p.startsWith('/api/leads/') || /\/retests?(?:\/|$)/.test(p)) },
 ];
 const rateBuckets = new Map();
 function rateLimit(req, p) {
@@ -3810,6 +3995,10 @@ const TIER_TABLE = [
   { method: 'POST', pattern: /^\/api\/repl\/[^/]+\/input$/, tier: 'W' },
   // D: bulk delete.
   { method: 'DELETE', pattern: /^\/api\/runs$/, tier: 'D' },
+  // D: every key-pool mutation and probe (SEC-025c) — including the legacy
+  // routes. `GET /api/keys` stays R; its `?reveal=1` handler checks tier D.
+  { method: 'POST', pattern: /^\/api\/keys(\/|$)/, tier: 'D' },
+  { method: 'DELETE', pattern: /^\/api\/keys(\/|$)/, tier: 'D' },
 ];
 const ROLE_TIERS = { viewer: ['R'], operator: ['R', 'W'], admin: ['R', 'W', 'D'] };
 function routeTier(method, p) {
@@ -4117,7 +4306,7 @@ async function handleRequest(req, res, webAuth) {
       const launch = job.launch || {};
       if (!launch.subscription) {
         const provs = (launch.models || []).map((m2) => String(m2).split(':')[0]);
-        const missing = provs.filter((pr) => PROVIDERS.some((P) => P.key === pr) && !apiKeys.get(pr) && !process.env[(PROVIDERS.find((P) => P.key === pr) || {}).envKey]);
+        const missing = provs.filter((pr) => PROVIDERS.some((P) => P.key === pr) && !poolHasKey(pr) && !process.env[(PROVIDERS.find((P) => P.key === pr) || {}).envKey]);
         if (missing.length) {
           return sendJson(res, 409, { error: `set the API key for ${[...new Set(missing)].join(', ')} again (it is kept only in memory), then resume` });
         }
@@ -4597,7 +4786,7 @@ async function handleRequest(req, res, webAuth) {
       // the evidence sections); shelling out to it keeps one implementation
       // instead of a second, drifting one in JavaScript.
       const out = await new Promise((resolve) => {
-        const child = spawn(BIN, ['rebuild', dir], { cwd: ROOT, env: { ...process.env, ...envOverrides() } });
+        const child = spawn(BIN, ['rebuild', dir], { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides() }) });
         let buf = '';
         child.stdout.on('data', (c) => { buf += c.toString('utf8'); });
         child.stderr.on('data', (c) => { buf += c.toString('utf8'); });
@@ -5157,7 +5346,9 @@ async function handleRequest(req, res, webAuth) {
     if (p === '/api/custom-providers') {
       if (req.method === 'GET') {
         const raw = await readJsonSafe(path.join(ROOT, '.neurosploit', 'custom_providers.json'), {});
-        const keys = await readJsonSafe(path.join(ROOT, '.neurosploit', 'keys.json'), {});
+        // Every key read goes through the shared v2 reader (lock, validation,
+        // quarantine) — a raw scalar read misreports a pool-shaped file.
+        const keyState = readKeyState();
         const out = Object.entries(raw || {}).map(([name, v]) => {
           // The registry started as {name: base_url}; both forms are live.
           const prof = typeof v === 'string' ? { base_url: v } : (v || {});
@@ -5176,7 +5367,7 @@ async function handleRequest(req, res, webAuth) {
             price_output: prof.price_output || 0,
             price_cache_read: prof.price_cache_read || 0,
             price_cache_write: prof.price_cache_write || 0,
-            key_set: !!(keys && keys[name]),
+            key_set: !!(keyState && keypool.poolEntries(keyState.file, name).length > 0),
           };
         });
         return sendJson(res, 200, out);
@@ -5251,26 +5442,127 @@ async function handleRequest(req, res, webAuth) {
       subChecks.set(cli.provider, r);
       return sendJson(res, 200, r);
     }
+    // ---- key pool API (SEC-025c) ------------------------------------------
+    // The array contract: provider rows carry masked `entries` (custom
+    // providers with saved pools included). Every mutation is tier D (see the
+    // tier table) and runs under the SEC-025a lock; probes are read-only.
+    // Errors are `{error}`: 400 invalid input, 404 unknown provider/entry id,
+    // 409 duplicate secret. The canary — any saved key — leaves the store only
+    // through `?reveal=1` (tier D, no-store).
     if (req.method === 'GET' && p === '/api/keys') {
-      return sendJson(res, 200, PROVIDERS.map((pr) => ({ provider: pr.key, set: apiKeys.has(pr.key) && !!apiKeys.get(pr.key), ...(baseUrls.has(pr.key) ? { baseUrl: baseUrls.get(pr.key) } : {}) })));
+      const reveal = u.searchParams.get('reveal') === '1';
+      if (reveal && !hasTierD(req)) {
+        return sendJson(res, 403, { error: 'revealing stored secrets requires an administrator account' });
+      }
+      return sendJson(res, 200, await buildKeyRows(reveal));
+    }
+    {
+      let em = p.match(/^\/api\/keys\/([^/]+)\/entries\/([^/]+)\/(verify|cooldown|healthy)$/);
+      if (em && req.method === 'POST') {
+        const provider = sanitizeProviderName(decodeURIComponent(em[1]));
+        if (!provider) return sendJson(res, 400, { error: 'invalid provider name' });
+        const id = decodeURIComponent(em[2]);
+        if (!ENTRY_ID_RE.test(id)) return sendJson(res, 400, { error: 'invalid entry id' });
+        if (!(await isKnownProvider(provider))) return sendJson(res, 404, { error: 'unknown provider' });
+        const keyState = readKeyState();
+        const entry = keyState ? findPoolEntry(keyState.file, provider, id) : null;
+        if (!entry) return sendJson(res, 404, { error: 'unknown entry id' });
+        const action = em[3];
+        if (action === 'verify') {
+          // Sanitized read-only probe — health is never mutated by probing.
+          return sendJson(res, 200, probeResponse(await probeKey(provider, entry.key)));
+        }
+        // Operator-forced health updates: they beat any in-flight stale CAS.
+        const now = Math.floor(Date.now() / 1000);
+        if (action === 'cooldown') {
+          const body = await readBody(req);
+          const minutes = body.minutes === undefined ? 15 : Number(body.minutes);
+          if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+            return sendJson(res, 400, { error: 'minutes must be an integer between 1 and 1440' });
+          }
+          const until = new Date(Date.now() + minutes * 60000).toISOString();
+          keypool.forceHealth(CONFIG_DIR, id, keypool.Event.operatorCooldown(until), now);
+        } else {
+          keypool.forceHealth(CONFIG_DIR, id, keypool.Event.operatorMarkHealthy(), now);
+        }
+        const fresh = readKeyState();
+        const updated = fresh ? findPoolEntry(fresh.file, provider, id) : null;
+        if (!updated) return sendJson(res, 404, { error: 'unknown entry id' });
+        const healthMap = keypool.readHealth(CONFIG_DIR, now).entries;
+        return sendJson(res, 200, maskedEntry(updated, healthMap, false));
+      }
+      em = p.match(/^\/api\/keys\/([^/]+)\/entries$/);
+      if (em && req.method === 'POST') {
+        const provider = sanitizeProviderName(decodeURIComponent(em[1]));
+        if (!provider) return sendJson(res, 400, { error: 'invalid provider name' });
+        if (!(await isKnownProvider(provider))) return sendJson(res, 404, { error: 'unknown provider' });
+        const body = await readBody(req);
+        const key = cleanKey(body.key);
+        if (!key) return sendJson(res, 400, { error: 'invalid key' });
+        const labelFlags = {};
+        const label = cleanLabel(body.label, labelFlags);
+        if (labelFlags.bad) return sendJson(res, 400, { error: 'invalid label' });
+        let entry;
+        try {
+          entry = keypool.addEntry(CONFIG_DIR, provider, key, label);
+        } catch (e) {
+          if (e.code === 'EEXIST') return sendJson(res, 409, { error: 'this key is already saved for the provider' });
+          if (e.code === 'EINVAL') return sendJson(res, 400, { error: 'invalid key' });
+          throw e;
+        }
+        try { refreshKeyViews(); } catch { /* stale views until the next load */ }
+        const healthMap = keypool.readHealth(CONFIG_DIR, Math.floor(Date.now() / 1000)).entries;
+        return sendJson(res, 201, maskedEntry(entry, healthMap, false));
+      }
+      em = p.match(/^\/api\/keys\/([^/]+)\/entries\/([^/]+)$/);
+      if (em && req.method === 'DELETE') {
+        const provider = sanitizeProviderName(decodeURIComponent(em[1]));
+        if (!provider) return sendJson(res, 400, { error: 'invalid provider name' });
+        const id = decodeURIComponent(em[2]);
+        if (!ENTRY_ID_RE.test(id)) return sendJson(res, 400, { error: 'invalid entry id' });
+        if (!(await isKnownProvider(provider))) return sendJson(res, 404, { error: 'unknown provider' });
+        const keyState = readKeyState();
+        const entry = keyState ? findPoolEntry(keyState.file, provider, id) : null;
+        if (!entry) return sendJson(res, 404, { error: 'unknown entry id' });
+        // Tombstoned and sidecar-scrubbed under the lock.
+        keypool.removeEntry(CONFIG_DIR, provider, id);
+        try { refreshKeyViews(); } catch { /* stale views until the next load */ }
+        return sendJson(res, 200, { ok: true });
+      }
     }
     if (req.method === 'POST' && p === '/api/keys') {
       const body = await readBody(req);
-      if (!body.provider || !PROVIDERS.some((pr) => pr.key === body.provider)) {
-        return sendJson(res, 400, { error: 'unknown provider' });
+      const provider = sanitizeProviderName(body.provider);
+      if (!provider) return sendJson(res, 400, { error: 'invalid provider' });
+      if (!(await isKnownProvider(provider))) return sendJson(res, 404, { error: 'unknown provider' });
+      let key = null;
+      if (body.key) {
+        // A non-empty key APPENDS one pool entry — never replaces. A
+        // duplicate secret changes nothing and answers 409.
+        key = cleanKey(body.key);
+        if (!key) return sendJson(res, 400, { error: 'invalid key' });
+        try {
+          keypool.addEntry(CONFIG_DIR, provider, key, null);
+        } catch (e) {
+          if (e.code === 'EEXIST') return sendJson(res, 409, { error: 'this key is already saved for the provider' });
+          if (e.code === 'EINVAL') return sendJson(res, 400, { error: 'invalid key' });
+          throw e;
+        }
+      } else {
+        // Empty/absent key clears the provider: every entry tombstoned.
+        keypool.clearProvider(CONFIG_DIR, provider);
       }
-      if (body.key) apiKeys.set(body.provider, body.key);
-      else apiKeys.delete(body.provider);
       if (body.baseUrl !== undefined) {
         const url = String(body.baseUrl || '').trim().replace(/\/+$/, '');
-        if (!url) baseUrls.delete(body.provider);
+        if (!url) baseUrls.delete(provider);
         else if (!/^https?:\/\//i.test(url)) return sendJson(res, 400, { error: 'baseUrl must start with http:// or https://' });
-        else baseUrls.set(body.provider, url);
+        else baseUrls.set(provider, url);
       }
-      await persistKeys();
-      let verify = { ok: null, message: 'saved' };
-      if (body.key && body.verify !== false) verify = await verifyKey(body.provider, body.key);
-      return sendJson(res, 200, { ok: true, verify });
+      await persistBaseUrls();
+      try { refreshKeyViews(); } catch { /* stale views until the next load */ }
+      if (!key) return sendJson(res, 200, { ok: true, verify: null });
+      // Embedded verify: the probe mapping, read-only (health untouched).
+      return sendJson(res, 200, { ok: true, verify: legacyVerifyFields(await probeKey(provider, key)) });
     }
     if (req.method === 'POST' && p === '/api/upload') {
       return handleUpload(req, res, u);
@@ -5279,29 +5571,40 @@ async function handleRequest(req, res, webAuth) {
       if (!sameOrigin(req)) return sendJson(res, 403, { error: 'cross-origin request refused' });
       if (!BIN) return sendJson(res, 500, { error: 'neurosploit binary not found — run `cargo build --release` in neurosploit-rs/' });
       const body = await readBody(req);
-      const key = String(body.key || '').trim();
-      if (!key || /[\r\n]/.test(key)) return sendJson(res, 400, { error: 'paste a single API key' });
-      const provider = body.provider ? String(body.provider).trim() : '';
-      if (provider && !/^[a-z0-9_]{1,32}$/.test(provider)) return sendJson(res, 400, { error: 'invalid provider' });
+      const key = cleanKey(body.key);
+      if (!key) return sendJson(res, 400, { error: 'paste a single API key' });
+      let provider = '';
+      if (body.provider) {
+        provider = sanitizeProviderName(body.provider);
+        if (!provider) return sendJson(res, 400, { error: 'invalid provider' });
+      }
       const baseUrl = body.baseUrl ? String(body.baseUrl).trim() : '';
       if (baseUrl && !/^https?:\/\/\S+$/i.test(baseUrl)) return sendJson(res, 400, { error: 'baseUrl must start with http:// or https://' });
       try {
-        return sendJson(res, 200, await detectKeyViaCli({ key, provider, baseUrl, probeAll: body.probeAll === true }));
+        // Field-allowlisted outcome: nothing outside the DetectOutcome shape
+        // (i.e. no raw upstream body/error) ever reaches the SPA.
+        return sendJson(res, 200, sanitizeDetectOutcome(await detectKeyViaCli({ key, provider, baseUrl, probeAll: body.probeAll === true })));
       } catch (e) {
         return sendJson(res, 502, { error: e.message });
       }
     }
     if (req.method === 'POST' && p === '/api/keys/verify') {
       const body = await readBody(req);
-      const key = body.key || apiKeys.get(body.provider);
-      if (!body.provider || !PROVIDERS.some((pr) => pr.key === body.provider)) return sendJson(res, 400, { error: 'unknown provider' });
-      if (!key) return sendJson(res, 400, { error: 'no key to verify' });
-      return sendJson(res, 200, await verifyKey(body.provider, key));
+      const provider = sanitizeProviderName(body.provider);
+      if (!provider) return sendJson(res, 400, { error: 'invalid provider' });
+      if (!(await isKnownProvider(provider))) return sendJson(res, 404, { error: 'unknown provider' });
+      const key = cleanKey(body.key);
+      if (!key) return sendJson(res, 400, { error: 'a key is required' });
+      return sendJson(res, 200, probeResponse(await probeKey(provider, key)));
     }
     m = p.match(/^\/api\/keys\/([^/]+)$/);
     if (req.method === 'DELETE' && m) {
-      apiKeys.delete(decodeURIComponent(m[1]));
-      await persistKeys();
+      const provider = sanitizeProviderName(decodeURIComponent(m[1]));
+      if (!provider) return sendJson(res, 400, { error: 'invalid provider' });
+      if (!(await isKnownProvider(provider))) return sendJson(res, 404, { error: 'unknown provider' });
+      // Legacy clear: every entry tombstoned, sidecars scrubbed.
+      keypool.clearProvider(CONFIG_DIR, provider);
+      try { refreshKeyViews(); } catch { /* stale views until the next load */ }
       return sendJson(res, 200, { ok: true });
     }
 
@@ -5759,4 +6062,4 @@ function startServer({ port = PORT, host = process.env.NEUROSPLOIT_WEB_HOST } = 
 
 if (require.main === module) startServer();
 
-module.exports = { startServer, atomicWriteSync, readJson };
+module.exports = { startServer, atomicWriteSync, readJson, binChildEnv, poolHasKey, keypool };

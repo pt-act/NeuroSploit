@@ -2431,6 +2431,20 @@ select.gm-filter, .gm-filter select { min-height: 30px; width: auto; min-width: 
 .key-row input { flex: 1; min-width: 140px; min-height: 32px; font-family: var(--mono); }
 .key-row .key-verify { flex-basis: 100%; padding-left: 18px; }
 .key-row .key-verify:empty { display: none; }
+/* key-pool entries (SEC-025c): masked preview, per-key health, plain actions */
+.key-entries { border-bottom: 1px solid var(--border); background: var(--surface-2, transparent); }
+.key-entry { display: flex; align-items: center; gap: 10px; padding: 7px 14px 7px 32px; font-size: var(--fs-xs); flex-wrap: wrap; }
+.key-entry + .key-entry { border-top: 1px dashed var(--border); }
+.key-preview { font-family: var(--mono); color: var(--text-dim); }
+.key-elabel { color: var(--text-faint); font-family: inherit; }
+.key-health { font-weight: 600; }
+.key-health.ready { color: var(--sev-low-fg); }
+.key-health.cooling { color: var(--sev-medium-fg, #d97706); }
+.key-health.auth-failed { color: var(--sev-critical-fg); }
+.key-cd { font-family: var(--mono); font-weight: 500; }
+.key-eact { display: flex; gap: 4px; margin-left: auto; flex-wrap: wrap; }
+.key-entry .key-verify { min-width: 0; }
+.key-entry .key-verify:empty { display: none; }
 @media (max-width: 680px) { .detect-row { flex-direction: column; } .key-name { width: auto; flex: 1; } }
 /* framework mapping */
 .fw-map { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }

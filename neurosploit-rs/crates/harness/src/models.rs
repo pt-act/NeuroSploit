@@ -5,6 +5,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::keyfailure;
+use crate::keyrotation::{Credential, KeyState};
+
 /// A model provider exposing an OpenAI-compatible `/chat/completions` endpoint.
 #[derive(Clone, Debug, Serialize)]
 pub struct Provider {
@@ -141,15 +144,88 @@ pub fn provider_for(key: &str) -> Option<Provider> {
         .or_else(|| crate::custom_providers::cached_provider_for(key))
 }
 
-/// Resolve a provider's API key from the environment, honoring common aliases.
-/// For Gemini we also accept `GOOGLE_API_KEY` (Google's standard env var name)
-/// when `GEMINI_API_KEY` is unset.
-fn resolve_key(p: &Provider) -> String {
+/// Keys usable for a provider right now. A set environment variable wins — it
+/// forms a single-entry ephemeral pool, the direct-CLI resolution rule —
+/// otherwise the saved pool's entries in file order. For Gemini we also accept
+/// `GOOGLE_API_KEY` (Google's standard env var name) when `GEMINI_API_KEY` is
+/// unset.
+pub fn available_keys(p: &Provider) -> Vec<String> {
     let mut k = std::env::var(p.env_key).unwrap_or_default();
     if k.is_empty() && p.key == "gemini" {
         k = std::env::var("GOOGLE_API_KEY").unwrap_or_default();
     }
-    k
+    if !k.is_empty() {
+        return vec![k];
+    }
+    let base = crate::custom_providers::install_base();
+    crate::keystore::pool_entries(&base, &p.key)
+        .into_iter()
+        .map(|e| e.key)
+        .collect()
+}
+
+/// Pool availability for auto-discovery: env or saved pool (custom included).
+pub fn key_available(p: &Provider) -> bool {
+    !available_keys(p).is_empty()
+}
+
+/// Like [`available_keys`], but as selectable credentials: a set environment
+/// variable forms the single-entry ephemeral pool (its entry id is
+/// `env:<VAR>`), otherwise the saved pool's entries in file order with their
+/// health eligibility and revision at enumeration time.
+pub fn available_entries(p: &Provider, now: i64) -> Vec<Credential> {
+    let (k, env_name) = {
+        let mut k = std::env::var(p.env_key).unwrap_or_default();
+        let mut name = p.env_key;
+        if k.is_empty() && p.key == "gemini" {
+            k = std::env::var("GOOGLE_API_KEY").unwrap_or_default();
+            name = "GOOGLE_API_KEY";
+        }
+        (k, name)
+    };
+    if !k.is_empty() {
+        return vec![Credential {
+            entry_id: format!("env:{env_name}"),
+            key: k,
+            env: true,
+            revision: 0,
+            state: KeyState::Eligible,
+        }];
+    }
+    let base = crate::custom_providers::install_base();
+    let dir = crate::keystore::dir(&base);
+    let file = crate::keypool::read_at(&dir, now).ok().map(|s| s.file);
+    let health = crate::keypool_health::read(&dir, now).ok();
+    let Some(file) = file else {
+        return Vec::new();
+    };
+    crate::keypool::pool_entries(&file, &p.key)
+        .iter()
+        .map(|e| {
+            let rec = health.as_ref().and_then(|h| h.entries.get(&e.id));
+            let state = match rec.map(|r| (r.state, r.cooldown_until.clone())) {
+                Some((crate::keypool_health::HealthState::Cooling, Some(until))) => {
+                    match crate::keypool_store::parse_rfc3339(&until) {
+                        Some(dl) => KeyState::Cooling(dl),
+                        None => KeyState::Eligible,
+                    }
+                }
+                Some((crate::keypool_health::HealthState::AuthFailed, _)) => KeyState::AuthFailed,
+                _ => KeyState::Eligible,
+            };
+            Credential {
+                entry_id: e.id.clone(),
+                key: e.key.clone(),
+                env: false,
+                revision: rec.map(|r| r.revision).unwrap_or(0),
+                state,
+            }
+        })
+        .collect()
+}
+
+fn resolve_key(p: &Provider) -> String {
+    available_keys(p).into_iter().next().unwrap_or_default()
 }
 
 /// A `provider:model` selection.
@@ -284,20 +360,31 @@ impl ChatClient {
     /// One chat completion. Errors (missing key, network, non-2xx) propagate so
     /// the pool can fail over to the next candidate model.
     pub async fn chat(&self, m: &ModelRef, system: &str, user: &str) -> Result<String> {
-        self.chat_labeled("", m, system, user).await
+        let p = provider_for(&m.provider).ok_or_else(|| anyhow!("unknown provider '{}'", m.provider))?;
+        let key = resolve_key(&p);
+        self.chat_labeled("", m, system, user, &key, crate::keypool_store::now_unix()).await
     }
 
     /// Same as [`chat`], attributing the provider-reported usage to `label` in
-    /// the [`crate::usage`] ledger.
-    pub async fn chat_labeled(&self, label: &str, m: &ModelRef, system: &str, user: &str) -> Result<String> {
+    /// the [`crate::usage`] ledger. The selected `key` is threaded by the
+    /// caller's request-scoped key rotation (SEC-025b) and `now` is the clock
+    /// the cooldown deadlines are computed against.
+    pub async fn chat_labeled(
+        &self,
+        label: &str,
+        m: &ModelRef,
+        system: &str,
+        user: &str,
+        key: &str,
+        now: i64,
+    ) -> Result<String> {
         let p = provider_for(&m.provider)
             .ok_or_else(|| anyhow!("unknown provider '{}'", m.provider))?;
         // AWS Bedrock speaks its own SigV4-signed Converse API, not the OpenAI
         // schema — handle it before the API-key / URL construction below.
         if p.key == "bedrock" {
-            return self.chat_bedrock(label, m, system, user).await;
+            return self.chat_bedrock(label, m, system, user, now).await;
         }
-        let key = resolve_key(&p);
         if key.is_empty() && p.key != "ollama" && p.key != "litellm" && p.key != "llamacpp" && p.key != "vllm" && p.key != "lmstudio" {
             let hint = if p.key == "gemini" { format!("{} (or GOOGLE_API_KEY)", p.env_key) } else { p.env_key.to_string() };
             return Err(anyhow!("no API key ({}) for provider '{}'", hint, p.key));
@@ -353,7 +440,7 @@ impl ChatClient {
 
         let mut req = http.post(&url).json(&body);
         if !key.is_empty() {
-            if azure { req = req.header("api-key", &key); } else { req = req.bearer_auth(&key); }
+            if azure { req = req.header("api-key", key); } else { req = req.bearer_auth(key); }
         }
         // Gateways that pin prompt-cache routing on a session id want it stable
         // across a run and distinct between runs.
@@ -366,50 +453,62 @@ impl ChatClient {
             if e.is_connect() {
                 let local = matches!(p.key, "ollama" | "litellm" | "llamacpp");
                 if local {
-                    anyhow!("{} connection refused at {} — is the server running? ({})", p.key, url, e)
+                    keyfailure::network(&p.key, "connection refused — is the server running?")
                 } else {
-                    anyhow!("{} connection error: {}", p.key, e)
+                    keyfailure::network(&p.key, "connection refused")
                 }
             } else if e.is_timeout() {
-                anyhow!("{} request timed out ({}s) for model '{}' — raise NEUROSPLOIT_HTTP_TIMEOUT, or the model may be too large/slow for this prompt", p.key, http_timeout_secs(), m.model)
+                keyfailure::network(&p.key, &format!(
+                    "timed out ({}s) for model '{}' — raise NEUROSPLOIT_HTTP_TIMEOUT, or the model may be too large/slow for this prompt",
+                    http_timeout_secs(), m.model
+                ))
             } else {
-                anyhow!("{} request error: {}", p.key, e)
+                keyfailure::network(&p.key, "transport error")
             }
         })?;
         let status = resp.status();
+        // Captured before the body read consumes `resp` — needed to classify
+        // non-2xx with the reset-header precedence.
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
+            .collect();
         // Read the body explicitly: a failure here (connection dropped mid-stream,
         // or the request timeout firing while a large response is still streaming)
         // must surface as itself, not get silently flattened to "" and then
         // reappear downstream as a bogus "EOF while parsing" JSON error.
         let text = resp.text().await.map_err(|e| {
             if e.is_timeout() {
-                anyhow!("{} response body read timed out ({}s) for model '{}' — large/slow response was cut off mid-stream; raise NEUROSPLOIT_HTTP_TIMEOUT or lower max_tokens", p.key, http_timeout_secs(), m.model)
+                keyfailure::network(&p.key, &format!(
+                    "response body read timed out ({}s) for model '{}' — large/slow response was cut off mid-stream; raise NEUROSPLOIT_HTTP_TIMEOUT or lower max_tokens",
+                    http_timeout_secs(), m.model
+                ))
             } else {
-                anyhow!("{} response body read failed (status {}) for model '{}': {}", p.key, status, m.model, e)
+                keyfailure::network(&p.key, &format!(
+                    "response body read failed (status {}) for model '{}'",
+                    status, m.model
+                ))
             }
         })?;
         if !status.is_success() {
-            return Err(anyhow!("{} returned {}: {}", p.key, status, truncate(&text, 200)));
+            return Err(keyfailure::from_http(&p.key, status.as_u16(), &headers, &text, now).into());
         }
         if text.trim().is_empty() {
-            return Err(anyhow!("{} returned an empty body (status {}) for model '{}'", p.key, status, m.model));
+            return Err(keyfailure::empty_result(&p.key, Some(status.as_u16()), "empty_response").into());
         }
         let v: serde_json::Value = match serde_json::from_str(&text) {
             Ok(v) => v,
-            Err(e) => {
+            Err(_) => {
                 // Some gateways emit Server-Sent Events even when stream wasn't
                 // requested. Reassemble the answer from the `data:` frames before
-                // giving up; only then report an unparseable body (with a snippet,
-                // so a truncated/HTML/error page is actually diagnosable).
+                // giving up; only then report an unparseable body.
                 if let Some(sse) = parse_sse_content(&text) {
                     if !sse.trim().is_empty() {
                         return Ok(sse);
                     }
                 }
-                return Err(anyhow!(
-                    "{} returned unparseable body ({} bytes, model '{}'): {} — body starts: {}",
-                    p.key, text.len(), m.model, e, truncate(text.trim_start(), 300)
-                ));
+                return Err(keyfailure::empty_result(&p.key, Some(status.as_u16()), "unparseable_response").into());
             }
         };
         if let Some((i, o, c)) = v.get("usage").and_then(crate::usage::parse) {
@@ -420,21 +519,12 @@ impl ChatClient {
         if choice.is_null() {
             // Some providers signal a soft failure with an empty `choices` and an
             // `error` object in an otherwise-200 body — surface that, not a blank.
-            let err = v["error"]["message"].as_str().unwrap_or("empty choices");
-            return Err(anyhow!("{} returned no choices: {}", p.key, truncate(err, 200)));
+            return Err(keyfailure::empty_result(&p.key, Some(status.as_u16()), "no_choices").into());
         }
         let content = extract_message_text(&choice["message"]);
         let finish = choice["finish_reason"].as_str().unwrap_or("unknown");
         if content.trim().is_empty() {
-            let hint = if finish == "length" {
-                " — raised max_tokens may help, or the model is reasoning-heavy for this prompt size"
-            } else {
-                ""
-            };
-            return Err(anyhow!(
-                "{} returned empty content (finish_reason={finish}, model='{}'){hint}",
-                p.key, m.model
-            ));
+            return Err(keyfailure::empty_result(&p.key, None, "empty_content").into());
         }
         // Output hit token limit with partial content — the JSON findings
         // block is likely truncated. Warn so the operator knows findings may
@@ -465,8 +555,10 @@ impl ChatClient {
         model: &str,
         system: &str,
         user: &str,
+        key: &str,
         mcp_config: Option<&str>,
         progress: Option<tokio::sync::mpsc::Sender<String>>,
+        now: i64,
     ) -> Result<String> {
         let bin = cli_binary_for(provider)
             .ok_or_else(|| anyhow!("no CLI/subscription backend for provider '{}'", provider))?;
@@ -475,13 +567,13 @@ impl ChatClient {
         // Claude Code can stream structured events (tools, commands, files) which
         // we surface live as a categorized activity feed, attributed to `label`.
         if bin == "claude" {
-            return self.chat_claude_stream(label, provider, model, &prompt, mcp_config, progress).await;
+            return self.chat_claude_stream(label, provider, model, &prompt, key, mcp_config, progress, now).await;
         }
         // Codex exec streams JSONL events (`--json`): commands it runs, agent
         // messages, file changes, token usage. Surface them live so recon and
         // exploitation are visible tool-by-tool instead of a silent black box.
         if bin == "codex" {
-            return self.chat_codex_stream(label, model, &prompt, mcp_config, progress).await;
+            return self.chat_codex_stream(label, model, &prompt, mcp_config, progress, now).await;
         }
 
         let mut cmd = Command::new(bin);
@@ -547,7 +639,10 @@ impl ChatClient {
         let mut child = cmd.spawn().map_err(|e| anyhow!("spawn {} failed: {}", bin, e))?;
         if prompt_via_stdin {
             if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(prompt.as_bytes()).await?;
+                stdin
+                    .write_all(prompt.as_bytes())
+                    .await
+                    .map_err(|_| keyfailure::network(bin, "stdin write failed"))?;
                 // Drop closes stdin so the CLI processes the prompt and exits.
             }
         } else {
@@ -557,26 +652,18 @@ impl ChatClient {
         }
         // Cap a single agentic CLI turn so a stuck tool-loop can't hang the run.
         let out = match tokio::time::timeout(Duration::from_secs(600), child.wait_with_output()).await {
-            Ok(r) => r?,
-            Err(_) => return Err(anyhow!("{} subscription CLI timed out after 600s", bin)),
+            Ok(r) => r.map_err(|_| keyfailure::network(bin, "process wait failed"))?,
+            Err(_) => return Err(keyfailure::network(bin, "subscription CLI timed out after 600s").into()),
         };
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
-            // The CLI often writes the real reason (rate limit, auth) to stdout,
-            // not stderr — surface both plus the exit code so the error isn't blank.
-            let detail = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else if !stdout.is_empty() {
-                stdout.clone()
-            } else {
-                "no output".to_string()
-            };
             // Agentic CLIs (esp. `codex exec` in bypass-sandbox mode) exit
             // non-zero when a tool/command they ran internally returned non-zero
             // (e.g. a curl/nmap that failed) — even though they produced a valid
             // final answer. Treat that as success and use the output; only fail
             // hard on a genuine auth/rate/quota error or when there's no output.
+            // (Triage only — the rotation classification below is structured.)
             let low = format!("{stdout}\n{stderr}").to_lowercase();
             let hard = ["not logged in", "please log in", "please login", "run /login",
                 "unauthorized", "not authenticated", "invalid api key", "no api key",
@@ -585,29 +672,25 @@ impl ChatClient {
             if !stdout.is_empty() && !hard {
                 return Ok(stdout);
             }
-            return Err(anyhow!(
-                "{} subscription CLI exit {}: {}",
-                bin,
-                out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
-                truncate(&detail, 240)
-            ));
+            let envelope = keyfailure::find_envelope(&stdout).or_else(|| keyfailure::find_envelope(&stderr));
+            return Err(keyfailure::from_envelope(bin, out.status.code(), envelope.as_ref(), now).into());
         }
         if stdout.is_empty() {
-            return Err(anyhow!("{} subscription CLI returned empty output", bin));
+            return Err(keyfailure::empty_result(bin, None, "empty_output").into());
         }
         // Subscription CLIs report a hit session/usage limit as ordinary stdout
         // with a ZERO exit code — a short sentence, not an error. Left as Ok it
         // becomes a "response" the agent then fails to parse, and the run burns
-        // every remaining agent against a dead session instead of pausing. Catch
-        // the sentinel (kept short so a real finding that merely mentions "rate
-        // limit" is not misread) and surface it as exhaustion so the pool parks.
+        // every remaining agent against a dead session. Catch the sentinel
+        // (kept short so a real finding that merely mentions "rate limit" is not
+        // misread) and surface it as the fixed session-limit failure.
         let low = stdout.to_lowercase();
         let session_dead = stdout.len() < 300 && [
             "session limit", "you've hit your", "you have hit your", "usage limit",
             "resets ", "reset at", "try again later", "come back later",
         ].iter().any(|k| low.contains(k));
         if session_dead {
-            return Err(anyhow!("{} subscription session/usage limit reached: {}", bin, truncate(&stdout, 160)));
+            return Err(keyfailure::session_limit(bin).into());
         }
         Ok(stdout)
     }
@@ -621,8 +704,10 @@ impl ChatClient {
         provider: &str,
         model: &str,
         prompt: &str,
+        key: &str,
         mcp_config: Option<&str>,
         progress: Option<tokio::sync::mpsc::Sender<String>>,
+        now: i64,
     ) -> Result<String> {
         let mut cmd = Command::new("claude");
         cmd.arg("-p").arg("--model").arg(model)
@@ -632,13 +717,14 @@ impl ChatClient {
         if provider == "zai" {
             // Z.ai GLM via the Claude Code CLI (devpack / cline / zcode): point
             // the CLI at Z.ai's Anthropic-compatible endpoint and authenticate
-            // with the Z.ai key, so `claude --model glm-5.3` drives GLM.
-            let token = std::env::var("ZAI_API_KEY").unwrap_or_default();
-            if token.trim().is_empty() {
-                return Err(anyhow!("Z.ai GLM via CLI needs ZAI_API_KEY (get a key at https://z.ai, see https://docs.z.ai/devpack/tool/cline)"));
+            // with the selected Z.ai key, so `claude --model glm-5.3` drives GLM.
+            // The token is set on THIS command only — never process-global env
+            // — so concurrent attempts cannot exchange credentials.
+            if key.trim().is_empty() {
+                return Err(anyhow!("Z.ai GLM via CLI needs a Z.ai key (saved pool or ZAI_API_KEY; get a key at https://z.ai, see https://docs.z.ai/devpack/tool/cline)"));
             }
             cmd.env("ANTHROPIC_BASE_URL", zai_anthropic_base_url())
-                .env("ANTHROPIC_AUTH_TOKEN", token)
+                .env("ANTHROPIC_AUTH_TOKEN", key)
                 .env_remove("ANTHROPIC_API_KEY");
         } else {
             // Subscription mode means the `claude` CLI must authenticate with the
@@ -656,7 +742,10 @@ impl ChatClient {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| anyhow!("spawn claude failed: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(prompt.as_bytes()).await?;
+            stdin
+                .write_all(prompt.as_bytes())
+                .await
+                .map_err(|_| keyfailure::network("claude", "stdin write failed"))?;
         }
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         let mut lines = BufReader::new(stdout).lines();
@@ -669,7 +758,8 @@ impl ChatClient {
         };
 
         let mut result = String::new();
-        let mut had_err = String::new();
+        let mut err_envelope: Option<serde_json::Value> = None;
+        let mut had_err = false;
         let read = async {
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
@@ -715,7 +805,11 @@ impl ChatClient {
                                 ti.unwrap_or(0), to.unwrap_or(0), cost.unwrap_or(0.0)));
                         }
                         if v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false) {
-                            had_err = v.get("result").and_then(|x| x.as_str()).unwrap_or("error").to_string();
+                            had_err = true;
+                            // Structured-only: classify from the event's error
+                            // envelope (or a JSON envelope in the result text).
+                            // Unstructured result prose never enters the message.
+                            err_envelope = v.get("error").cloned().or_else(|| keyfailure::find_envelope(&result));
                         }
                     }
                     _ => {}
@@ -724,14 +818,14 @@ impl ChatClient {
         };
         // Bound the whole streamed turn.
         if tokio::time::timeout(Duration::from_secs(900), read).await.is_err() {
-            return Err(anyhow!("claude stream timed out after 900s"));
+            return Err(keyfailure::network("claude", "stream timed out after 900s").into());
         }
-        let _ = child.wait().await;
-        if !had_err.is_empty() && result.is_empty() {
-            return Err(anyhow!("claude: {}", truncate(&had_err, 240)));
+        let exit = child.wait().await.ok().and_then(|s| s.code());
+        if had_err {
+            return Err(keyfailure::from_envelope("claude", exit, err_envelope.as_ref(), now).into());
         }
         if result.is_empty() {
-            return Err(anyhow!("claude stream produced no result"));
+            return Err(keyfailure::empty_result("claude", None, "no_result").into());
         }
         Ok(result)
     }
@@ -747,6 +841,7 @@ impl ChatClient {
         prompt: &str,
         mcp_config: Option<&str>,
         progress: Option<tokio::sync::mpsc::Sender<String>>,
+        now: i64,
     ) -> Result<String> {
         let mut cmd = Command::new("codex");
         cmd.arg("exec").arg("--json").arg("--model").arg(model)
@@ -850,10 +945,10 @@ impl ChatClient {
         };
         // Bound the whole streamed turn (matches the buffered path's cap).
         if tokio::time::timeout(Duration::from_secs(900), read).await.is_err() {
-            return Err(anyhow!("codex stream timed out after 900s"));
+            return Err(keyfailure::network("codex", "stream timed out after 900s").into());
         }
-        let status = child.wait().await.ok();
-        // Drain stderr for auth/rate diagnostics if we got nothing usable.
+        let exit = child.wait().await.ok().and_then(|s| s.code());
+        // Drain stderr for a structured error envelope if we got nothing usable.
         if result.is_empty() {
             let mut errbuf = String::new();
             let mut el = BufReader::new(stderr).lines();
@@ -862,16 +957,14 @@ impl ChatClient {
                 errbuf.push_str(&l);
                 if errbuf.len() > 2000 { break; }
             }
-            let low = errbuf.to_lowercase();
-            let hard = ["not logged in", "please log in", "please login", "run /login",
-                "unauthorized", "not authenticated", "invalid api key", "no api key",
-                "rate limit", "429", "quota", "credit balance", "usage limit"]
-                .iter().any(|k| low.contains(k));
-            let code = status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
-            if hard || !errbuf.trim().is_empty() {
-                return Err(anyhow!("codex subscription CLI exit {}: {}", code, truncate(errbuf.trim(), 240)));
+            if !errbuf.trim().is_empty() {
+                // Structured-only (SEC-025b): classify from a JSON error
+                // envelope; raw stderr never enters the message, so
+                // unclassifiable diagnostics stay non-rotating.
+                let envelope = keyfailure::find_envelope(&errbuf);
+                return Err(keyfailure::from_envelope("codex", exit, envelope.as_ref(), now).into());
             }
-            return Err(anyhow!("codex stream produced no result"));
+            return Err(keyfailure::empty_result("codex", None, "no_result").into());
         }
         Ok(result)
     }
@@ -975,10 +1068,10 @@ pub async fn cli_login_status(provider: &str) -> LoginStatus {
     if !binary_in_path(bin) { return LoginStatus::NotInstalled; }
     // Z.ai GLM runs through the `claude` binary but authenticates with a Z.ai
     // key, not the Claude login — so a trivial `claude` probe here would check
-    // the wrong credential. It's usable iff the binary exists and ZAI_API_KEY
-    // is set.
+    // the wrong credential. It's usable iff the binary exists and a Z.ai key
+    // is available: the saved pool or ZAI_API_KEY (SEC-025b pool threading).
     if provider == "zai" {
-        let has_key = std::env::var("ZAI_API_KEY").map(|v| !v.trim().is_empty()).unwrap_or(false);
+        let has_key = provider_for(provider).map(|p| key_available(&p)).unwrap_or(false);
         return if has_key { LoginStatus::LoggedIn } else { LoginStatus::NotLoggedIn };
     }
     let mut cmd = Command::new(bin);
@@ -1312,6 +1405,7 @@ impl ChatClient {
         m: &ModelRef,
         system: &str,
         user: &str,
+        now: i64,
     ) -> Result<String> {
         let region = std::env::var("BEDROCK_REGION")
             .or_else(|_| std::env::var("AWS_REGION"))
@@ -1393,26 +1487,45 @@ impl ChatClient {
         }
         let resp = req.send().await.map_err(|e| {
             if e.is_timeout() {
-                anyhow!(
-                    "bedrock request timed out ({}s) for model '{}' — raise NEUROSPLOIT_HTTP_TIMEOUT",
+                keyfailure::network("bedrock", &format!(
+                    "request timed out ({}s) for model '{}' — raise NEUROSPLOIT_HTTP_TIMEOUT",
                     http_timeout_secs(),
                     m.model
-                )
+                ))
+            } else if e.is_connect() {
+                keyfailure::network("bedrock", "connection refused")
             } else {
-                anyhow!("bedrock request error: {e}")
+                keyfailure::network("bedrock", "transport error")
             }
         })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!("bedrock returned {}: {}", status, truncate(&text, 300)));
-        }
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            anyhow!(
-                "bedrock returned unparseable body ({e}): {}",
-                truncate(text.trim_start(), 300)
-            )
+        let headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
+            .collect();
+        let text = resp.text().await.map_err(|e| {
+            if e.is_timeout() {
+                keyfailure::network("bedrock", &format!(
+                    "response body read timed out ({}s) for model '{}'",
+                    http_timeout_secs(), m.model
+                ))
+            } else {
+                keyfailure::network("bedrock", &format!(
+                    "response body read failed (status {}) for model '{}'",
+                    status, m.model
+                ))
+            }
         })?;
+        if !status.is_success() {
+            return Err(keyfailure::from_http("bedrock", status.as_u16(), &headers, &text, now).into());
+        }
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(keyfailure::empty_result("bedrock", Some(status.as_u16()), "unparseable_response").into());
+            }
+        };
         let input = v["usage"]["inputTokens"].as_u64().unwrap_or(0);
         let output = v["usage"]["outputTokens"].as_u64().unwrap_or(0);
         if input + output > 0 {
@@ -1428,12 +1541,16 @@ impl ChatClient {
             }
         }
         if out.trim().is_empty() {
+            // stopReason/guard text is raw body content — only the fixed code
+            // reaches the message (surfaced in the exhaustion/warn path below).
             let reason = v["stopReason"].as_str().unwrap_or("unknown");
-            let guard = v.get("message").and_then(|x| x.as_str()).unwrap_or("");
-            return Err(anyhow!(
-                "bedrock returned empty content (stopReason={reason}, model='{}') {guard}",
-                m.model
-            ));
+            if reason != "unknown" && reason != "end_turn" && reason != "stop_sequence" {
+                eprintln!(
+                    "[models] ⚠ bedrock empty content (stopReason={reason}, model='{}')",
+                    m.model
+                );
+            }
+            return Err(keyfailure::empty_result("bedrock", Some(status.as_u16()), "empty_content").into());
         }
         Ok(out)
     }

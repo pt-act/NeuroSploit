@@ -1,3 +1,4 @@
+use crate::keyrotation::{RequestScope, SelectOutcome, Terminal, MAX_ATTEMPTS};
 use crate::models::{ChatClient, ModelRef};
 use anyhow::{anyhow, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,6 +95,9 @@ pub struct ModelPool {
     tokens_used: Arc<std::sync::atomic::AtomicU64>,
     /// Token budget ceiling (0 = unlimited).
     token_limit: std::sync::atomic::AtomicU64,
+    /// Clock the key-cooldown deadlines are computed and waited against
+    /// (SEC-025b). Injectable so paused-clock tests can drive cooldown waits.
+    clock: crate::keyrotation::Clock,
 }
 
 impl ModelPool {
@@ -131,7 +135,14 @@ impl ModelPool {
             tried_auto: Arc::new(Mutex::new(Vec::new())),
             tokens_used: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             token_limit: std::sync::atomic::AtomicU64::new(0),
+            clock: crate::keyrotation::system_clock(),
         }
+    }
+
+    /// Test seam: drive the key-cooldown clock (tokio-paused tests).
+    #[cfg(test)]
+    pub fn set_clock(&mut self, clock: crate::keyrotation::Clock) {
+        self.clock = clock;
     }
 
     /// Reset the consecutive auth-failure counter (called on any successful completion).
@@ -300,11 +311,22 @@ impl ModelPool {
         }
     }
 
-    /// One completion for a model, via subscription CLI (optionally with MCP) or
-    /// HTTP API, with a short retry/backoff. `label` (e.g. the agent name) tags
-    /// the streamed activity so each command/tool is attributable.
-    async fn one(&self, label: &str, m: &ModelRef, system: &str, user: &str) -> Result<String> {
-        use crate::resilience::{classify_error, ErrorClass, MAX_TRANSIENT_RETRIES, retry_delay};
+    /// One completion for a model — its pool keys in file order, on the
+    /// request-scoped key-rotation budget (SEC-025b): at most `MAX_ATTEMPTS`
+    /// provider attempts (HTTP + CLI) and `distinct eligible + 1` credential
+    /// selections per logical request, no inner reset. A rotating failure moves
+    /// to the next credential; a non-rotating one returns to the caller so the
+    /// candidate/fallback chain can continue in-budget. `label` (e.g. the agent
+    /// name) tags the streamed activity so each command/tool is attributable.
+    async fn one(
+        &self,
+        label: &str,
+        m: &ModelRef,
+        system: &str,
+        user: &str,
+        scope: &mut RequestScope,
+    ) -> Result<String> {
+        use crate::resilience::{MAX_TRANSIENT_RETRIES, retry_delay};
 
         if self.is_cancelled() {
             return Err(anyhow!("cancelled"));
@@ -318,53 +340,101 @@ impl ModelPool {
             return Ok(hit);
         }
         let progress = self.progress();
-        let mut last = anyhow::anyhow!("no attempt");
-        for attempt in 0..MAX_TRANSIENT_RETRIES {
+        let mut last: Option<crate::keyfailure::TypedFailure> = None;
+        let give_up = |last: &Option<crate::keyfailure::TypedFailure>| -> Result<String> {
+            Err(last
+                .clone()
+                .map(|t| t.into())
+                .unwrap_or_else(|| crate::keyfailure::no_keys(&m.provider).into()))
+        };
+        loop {
             if self.is_cancelled() {
                 return Err(anyhow!("cancelled"));
             }
-            if attempt > 0 {
-                tokio::time::sleep(retry_delay(attempt)).await;
+            let cred = match scope.select(&m.provider, use_cli) {
+                SelectOutcome::Picked(c) => Some(c),
+                SelectOutcome::Keyless => None,
+                SelectOutcome::PoolExhausted | SelectOutcome::CapReached => {
+                    return give_up(&last);
+                }
+            };
+            let key = cred.as_ref().map(|c| c.key.clone()).unwrap_or_default();
+            if let Some(c) = &cred {
+                scope.note_engaged(&m.provider, &c.entry_id);
             }
-            let call = async {
-                if use_cli {
-                    self.client
-                        .chat_cli(label, &m.provider, &m.model, system, user, self.mcp_config.as_deref(), progress.clone())
-                        .await
-                } else {
-                    self.client.chat_labeled(label, m, system, user).await
+            // Transient errors retry the same credential (no rotation); every
+            // retry still spends one provider attempt from the request budget.
+            let mut transient = 0u32;
+            loop {
+                if self.is_cancelled() {
+                    return Err(anyhow!("cancelled"));
                 }
-            };
-            let r = tokio::select! {
-                biased;
-                _ = wait_cancelled(&self.cancel) => return Err(anyhow!("cancelled")),
-                r = call => r,
-            };
-            match r {
-                Ok(t) => {
-                    crate::cache::put(&cache_key, &m.model, &t);
-                    return Ok(t);
+                if scope.attempts_used() >= MAX_ATTEMPTS {
+                    return give_up(&last);
                 }
-                Err(e) => {
-                    let class = classify_error(&format!("{e:#}"));
-                    match class {
-                        ErrorClass::Auth | ErrorClass::Exhaustion |
-                        ErrorClass::Permanent | ErrorClass::ContentRefusal => return Err(e),
-                        ErrorClass::ContextOverflow => {
-                            return Err(anyhow!("context_overflow: {e}"));
+                if transient > 0 {
+                    tokio::time::sleep(retry_delay(transient)).await;
+                }
+                let now = scope.now();
+                let call = async {
+                    if use_cli {
+                        self.client
+                            .chat_cli(
+                                label,
+                                &m.provider,
+                                &m.model,
+                                system,
+                                user,
+                                &key,
+                                self.mcp_config.as_deref(),
+                                progress.clone(),
+                                now,
+                            )
+                            .await
+                    } else {
+                        self.client.chat_labeled(label, m, system, user, &key, now).await
+                    }
+                };
+                let r = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&self.cancel) => return Err(anyhow!("cancelled")),
+                    r = call => r,
+                };
+                match r {
+                    Ok(t) => {
+                        scope.note_attempt();
+                        if let Some(c) = &cred {
+                            scope.mark_success(c);
                         }
-                        ErrorClass::ImageRejection => {
-                            return Err(anyhow!("image_rejection: {e}"));
+                        crate::cache::put(&cache_key, &m.model, &t);
+                        return Ok(t);
+                    }
+                    Err(e) => {
+                        let tf = crate::keyrotation::typed(&e);
+                        if tf.attempted {
+                            scope.note_attempt();
                         }
-                        ErrorClass::Transient => {
-                            // transient — retry with backoff
-                            last = e;
+                        if let Some(c) = &cred {
+                            scope.mark(c, &tf);
                         }
+                        last = Some(tf.clone());
+                        if tf.transient
+                            && transient + 1 < MAX_TRANSIENT_RETRIES as u32
+                            && scope.attempts_used() < MAX_ATTEMPTS
+                        {
+                            transient += 1;
+                            continue;
+                        }
+                        if tf.kind.rotates() {
+                            // Rotating failure: the credential is done for this
+                            // request — move to the next one of the same model.
+                            break;
+                        }
+                        return Err(e);
                     }
                 }
             }
         }
-        Err(last)
     }
 
     /// Complete a prompt, trying each candidate model until one succeeds.
@@ -387,6 +457,13 @@ impl ModelPool {
         let _permit = self.sem.acquire().await.expect("semaphore closed");
         // Hold here if the operator paused. Before the permit is spent on work.
         self.pause_gate().await;
+        // One request-scoped key-rotation budget (SEC-025b) covers this whole
+        // logical request: candidate keys, candidates, auto-fallbacks and the
+        // post-expiry retry all draw on it — no inner reset.
+        let mut scope = RequestScope::new(self.clock.clone());
+        // The +1 post-expiry retry and the manual park are one-shot per request.
+        let mut waited = false;
+        let mut parked = false;
         loop {
             if self.is_cancelled() {
                 return Err(anyhow!("cancelled"));
@@ -415,55 +492,136 @@ impl ModelPool {
                 }
             }
             let mut last = anyhow!("no candidate models");
-            let mut exhausted = false;
+            // Whether `last` came from a dispatched attempt: the exhaustion
+            // result is exact, so a selection-level no-keys error from a later
+            // candidate never displaces the last provider attempt error.
+            let mut last_is_attempt = false;
             let mut auth_failed = false;
-            for m in &order {
+            let mut exhausted = false;
+            let attempts_before = scope.attempts_used();
+            let selections_before = scope.selections_used();
+            let mut i = 0;
+            while i < order.len() {
                 if self.is_cancelled() {
                     return Err(anyhow!("cancelled"));
                 }
-                match self.one(label, m, system, user).await {
+                // The sweep stops the moment the request budget is spent:
+                // exhaustion returns the last sanitized typed error exactly.
+                if scope.cap_hit() || scope.attempts_used() >= MAX_ATTEMPTS {
+                    break;
+                }
+                let m = order[i].clone();
+                match self.one(label, &m, system, user, &mut scope).await {
                     Ok(text) => {
                         self.reset_auth_fails();
                         self.record_tokens(text.len());
-                        return Ok((m.clone(), text));
+                        return Ok((m, text));
                     }
                     Err(e) => {
-                        if is_auth_failure(&e) {
+                        let t = crate::keyrotation::typed(&e);
+                        if t.kind.is_auth() || is_auth_failure(&e) {
                             auth_failed = true;
                             self.inc_auth_fails();
-                        } else if is_exhaustion(&e) {
+                        }
+                        if t.kind.is_cooling() || is_exhaustion(&e) {
                             exhausted = true;
                         }
-                        last = e;
+                        // The exhaustion result is exact: once an attempt has
+                        // produced a typed error, a selection-level no-keys
+                        // error from a later candidate must not displace it.
+                        if t.attempted || !last_is_attempt {
+                            last_is_attempt = t.attempted;
+                            last = e;
+                        }
+                    }
+                }
+                i += 1;
+                // Every configured candidate failed. Before parking the run and
+                // waiting for a human, use whatever else this machine can actually
+                // reach — another logged-in CLI subscription, or a provider whose
+                // API key is in the environment — in-budget. Each is offered once.
+                if i >= order.len() && (auth_failed || exhausted) && !self.is_cancelled() {
+                    if let Some(alt) = self.next_auto_fallback(&order) {
+                        if let Some(tx) = self.progress() {
+                            let _ = tx.send(format!(
+                                "notify: ⇄ {} unavailable — falling back to {}:{} and continuing.",
+                                order.first().map(|m| m.provider.clone()).unwrap_or_default(),
+                                alt.provider, alt.model
+                            )).await;
+                        }
+                        if let Ok(mut fb) = self.fallback.lock() {
+                            fb.insert(0, alt.clone());
+                        }
+                        self.reset_auth_fails();
+                        order.push(alt);
                     }
                 }
             }
-            // Every configured candidate failed. Before parking the run and
-            // waiting for a human, use whatever else this machine can actually
-            // reach — another logged-in CLI subscription, or a provider whose
-            // API key is in the environment. A run that stops because one
-            // provider ran out of quota, on a box with three other usable
-            // backends, is a run that stopped for no reason.
-            if (auth_failed || exhausted) && !self.is_cancelled() {
-                if let Some(alt) = self.next_auto_fallback(&order) {
+            // A sweep that could not spend anything cannot improve by looping.
+            let made_progress = scope.attempts_used() > attempts_before
+                || scope.selections_used() > selections_before;
+            // Rotation terminal (SEC-025b) over every key of every visited pool.
+            match scope.terminal() {
+                Terminal::Wait(dl) if scope.can_post_expiry() && !waited => {
+                    // All cooling and self-recovering: wait (cancellable) for
+                    // the earliest cooldown deadline, then spend the +1
+                    // post-expiry selection and one attempt in another sweep.
+                    waited = true;
+                    let secs = (dl - scope.now()).max(0) as u64;
                     if let Some(tx) = self.progress() {
                         let _ = tx.send(format!(
-                            "notify: ⇄ {} unavailable — falling back to {}:{} and continuing.",
-                            order.first().map(|m| m.provider.clone()).unwrap_or_default(),
-                            alt.provider, alt.model
+                            "notify: ⏳ all keys cooling — waiting {secs}s for the earliest cooldown, then retrying once."
                         )).await;
                     }
-                    if let Ok(mut fb) = self.fallback.lock() {
-                        fb.insert(0, alt.clone());
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&self.cancel) => return Err(anyhow!("cancelled")),
+                        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
                     }
-                    self.reset_auth_fails();
                     continue;
                 }
-                // Nothing else is reachable — now a human really is required.
-                self.park_exhausted(&last, auth_failed).await;
-                continue;
+                Terminal::Wait(_) => {
+                    // No post-expiry budget left: the last error, no wait.
+                    return Err(last);
+                }
+                Terminal::Park => {
+                    // Every rotating credential needs an operator (auth
+                    // failures) — manual park until /continue or cancel.
+                    if !parked {
+                        parked = true;
+                        self.park_exhausted(&last, true).await;
+                        if self.is_cancelled() {
+                            return Err(anyhow!("cancelled"));
+                        }
+                        if made_progress && !scope.cap_hit() && scope.attempts_used() < MAX_ATTEMPTS {
+                            continue;
+                        }
+                    }
+                    return Err(last);
+                }
+                Terminal::GiveUp => {
+                    // Existing run-level UX for cases the rotation terminal
+                    // does not cover (keyless CLI / non-rotating exhaustion):
+                    // a dead token/session with nothing else reachable parks
+                    // the run for /continue instead of silently ending it.
+                    if (auth_failed || exhausted)
+                        && !self.is_cancelled()
+                        && !scope.cap_hit()
+                        && scope.attempts_used() < MAX_ATTEMPTS
+                        && !parked
+                    {
+                        parked = true;
+                        self.park_exhausted(&last, auth_failed).await;
+                        if self.is_cancelled() {
+                            return Err(anyhow!("cancelled"));
+                        }
+                        if made_progress {
+                            continue;
+                        }
+                    }
+                    return Err(last);
+                }
             }
-            return Err(last);
         }
     }
 
@@ -488,6 +646,11 @@ impl ModelPool {
             if !installed.contains(&bin) {
                 continue;
             }
+            // Z.ai's CLI path threads a selected credential (no key, no run),
+            // so it is only a fallback when a key is actually available.
+            if pr.key == "zai" && !crate::models::key_available(&pr) {
+                continue;
+            }
             let Some(model) = pr.models.first() else { continue };
             if known(pr.key, model, &tried) {
                 continue;
@@ -496,7 +659,19 @@ impl ModelPool {
             return Some(ModelRef { provider: pr.key.to_string(), model: (*model).to_string(), force_backend: None });
         }
         for pr in crate::models::providers() {
-            if std::env::var(pr.env_key).ok().filter(|v| !v.trim().is_empty()).is_none() {
+            if !crate::models::key_available(&pr) {
+                continue;
+            }
+            let Some(model) = pr.models.first() else { continue };
+            if known(pr.key, model, &tried) {
+                continue;
+            }
+            tried.push(format!("{}:{}", pr.key, model));
+            return Some(ModelRef { provider: pr.key.to_string(), model: (*model).to_string(), force_backend: None });
+        }
+        for name in crate::custom_providers::list_profiles(&crate::custom_providers::install_base()).keys() {
+            let Some(pr) = crate::models::provider_for(name) else { continue };
+            if !crate::models::key_available(&pr) {
                 continue;
             }
             let Some(model) = pr.models.first() else { continue };
@@ -578,15 +753,24 @@ impl ModelPool {
     }
 
     /// Backends usable right now, one model per provider: an installed
-    /// subscription CLI, or a provider whose API key is in the environment.
+    /// subscription CLI, or a provider with a usable key (env or saved pool).
     pub fn reachable_backends(&self) -> Vec<ModelRef> {
         let installed = crate::models::installed_cli_backends();
         let mut out = Vec::new();
         for pr in crate::models::providers() {
             let usable = (pr.kind == "cli"
                 && crate::models::cli_binary_for(pr.key).map(|b| installed.contains(&b)).unwrap_or(false))
-                || std::env::var(pr.env_key).ok().filter(|v| !v.trim().is_empty()).is_some();
+                || crate::models::key_available(&pr);
             if !usable {
+                continue;
+            }
+            if let Some(model) = pr.models.first() {
+                out.push(ModelRef { provider: pr.key.to_string(), model: (*model).to_string(), force_backend: None });
+            }
+        }
+        for name in crate::custom_providers::list_profiles(&crate::custom_providers::install_base()).keys() {
+            let Some(pr) = crate::models::provider_for(name) else { continue };
+            if !crate::models::key_available(&pr) {
                 continue;
             }
             if let Some(model) = pr.models.first() {
@@ -617,7 +801,9 @@ impl ModelPool {
                 Ok(p) => p,
                 Err(_) => break,
             };
-            if let Ok(text) = self.one("validate", m, system, user).await {
+            // Each vote is its own logical request: its own rotation budget.
+            let mut scope = RequestScope::new(self.clock.clone());
+            if let Ok(text) = self.one("validate", m, system, user, &mut scope).await {
                 match parse_verdict(&text) {
                     Verdict::Confirmed => tally.confirmed += 1,
                     Verdict::Rejected => tally.rejected += 1,

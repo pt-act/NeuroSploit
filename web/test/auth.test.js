@@ -22,7 +22,7 @@ function fixture(t, overrides = {}) {
   const configDir = path.join(root, '.neurosploit');
   const authFile = path.join(configDir, 'auth-users.json');
   fs.mkdirSync(path.join(root, 'web', 'public'), { recursive: true });
-  for (const file of ['server.js', 'public/index.html', 'public/login.html']) {
+  for (const file of ['server.js', 'keypool.js', 'keypool-schema.js', 'keypool-store.js', 'keypool-health.js', 'public/index.html', 'public/login.html']) {
     fs.copyFileSync(path.join(web, file), path.join(root, 'web', file));
   }
 

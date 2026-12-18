@@ -2245,6 +2245,9 @@ pub(crate) fn spawn_engagement(base: &Path, mut cfg: RunConfig, mut mcp: bool, m
     } else { None };
 
     let refs: Vec<ModelRef> = cfg.models.iter().map(|s| ModelRef::parse(s)).collect();
+    // Seed the authoritative status.json.key_rotations counter before the pool
+    // exists (resume-seeded), so handoffs persist from the first request on.
+    harness::keyrotation::init(&workdir);
     let pool = ModelPool::with_auth(refs, cfg.concurrency, cfg.subscription, mcp_config);
     let cancel = pool.cancel_handle();
     let soft = pool.soft_handle();
@@ -3902,7 +3905,12 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
 
 fn write_status(workdir: &Path, state: &str, extra: &str) {
     let p = workdir.join("status.json");
-    let _ = std::fs::write(&p, format!("{{\"state\":\"{state}\",\"ts\":{}{}}}", now_ts(),
-        if extra.is_empty() { String::new() } else { format!(",{extra}") }));
+    // Built under the key-rotation persist lock so `key_rotations` (the
+    // authoritative counter) is embedded exactly and never wiped by this write.
+    let _ = harness::keyrotation::write_json_with_count(&p, |key_rotations| {
+        format!("{{\"state\":\"{state}\",\"ts\":{},\"key_rotations\":{key_rotations}{}}}", now_ts(),
+            if extra.is_empty() { String::new() } else { format!(",{extra}") })
+            .into_bytes()
+    });
 }
 
