@@ -44,6 +44,7 @@ pub mod retest;
 pub mod wrapup;
 pub mod creds;
 pub mod drop_log;
+pub mod host_url_value_policy;
 pub mod exec_boundary;
 pub mod sandbox_lifecycle;
 pub mod spawn_guard;

@@ -62,10 +62,22 @@ pub fn parse_loot(loot: &[String], drops: &crate::drop_log::DropLog) -> Vec<Cred
         if let Some(plen) = token_prefix {
             let rest = &l[plen..];
             let (val, host) = match rest.rsplit_once('@') {
-                Some((v, h)) if !sanitize_host(h).is_empty() => (v.trim().to_string(), sanitize_host(h)),
+                Some((v, h)) if host_intent(h) => {
+                    if !credential_host_ok(h) {
+                        drops.record(crate::drop_log::DropReason::UnsafeHost);
+                        continue;
+                    }
+                    (v.trim().to_string(), h.to_string())
+                }
                 _ => (rest.trim().to_string(), String::new()),
             };
-            if val.len() >= 8 && val.len() <= 2048 && !val.contains('<') && !val.contains('>') && !val.contains(' ') {
+            if val.len() >= 8
+                && val.len() <= 2048
+                && crate::host_url_value_policy::safe_token(&val)
+                && !val.contains('<')
+                && !val.contains('>')
+                && !val.contains(' ')
+            {
                 let key = format!("token:{val}@{host}");
                 if seen.insert(key) {
                     out.push(Credential { user: String::new(), secret: val, host, kind: "token".into() });
@@ -81,11 +93,17 @@ pub fn parse_loot(loot: &[String], drops: &crate::drop_log::DropLog) -> Vec<Cred
         }
         let l = l.strip_prefix("cred:").or_else(|| l.strip_prefix("credential:")).unwrap_or(l);
         let is_hash = l.to_ascii_lowercase().contains("hash") || l.to_ascii_lowercase().contains("ntlm");
-        // Split on the LAST '@' only, and only when what follows it actually
-        // sanitizes to a host — a password containing '@' must not be mistaken
-        // for a user@host separator.
+        // Split on the LAST '@' only, and only when what follows it is
+        // host-intent — a password containing '@' must not be mistaken for a
+        // user@host separator.
         let (body, host) = match l.rsplit_once('@') {
-            Some((b, h)) if !sanitize_host(h).is_empty() => (b, sanitize_host(h)),
+            Some((b, h)) if host_intent(h) => {
+                if !credential_host_ok(h) {
+                    drops.record(crate::drop_log::DropReason::UnsafeHost);
+                    continue;
+                }
+                (b, h.to_string())
+            }
             _ => (l, String::new()),
         };
         let Some((user, secret)) = body.split_once(':') else { continue };
@@ -96,11 +114,10 @@ pub fn parse_loot(loot: &[String], drops: &crate::drop_log::DropLog) -> Vec<Cred
             continue;
         }
         // Reject anything that still looks like a template/placeholder.
-        if secret.contains('<') || secret.contains('>') || secret == "pass" || secret == "password" {
+        if secret.contains('<') || secret.contains('>') {
             drops.record(crate::drop_log::DropReason::UnsafeValue);
             continue;
         }
-        let host = sanitize_host(&host);
         let key = format!("{user}:{secret}@{host}");
         if seen.insert(key) {
             out.push(Credential { user, secret, host, kind: if is_hash { "hash".into() } else { "password".into() } });
@@ -109,18 +126,14 @@ pub fn parse_loot(loot: &[String], drops: &crate::drop_log::DropLog) -> Vec<Cred
     out
 }
 
-/// A shell-safe-ish host/IP: alnum, dot, dash, colon only, AND it must contain a
-/// '.' or ':' — a bare alphanumeric word is not distinguishable from the tail of
-/// a password and must not be treated as a hostname.
-fn sanitize_host(h: &str) -> String {
-    let h = h.trim().trim_end_matches(['/', ')', ']', ',', '.']);
-    if h.is_empty()
-        || !h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
-        || !h.contains(['.', ':'])
-    {
-        return String::new();
-    }
-    h.to_string()
+fn host_intent(h: &str) -> bool {
+    h.contains('.')
+        || h.contains(':')
+        || (h.len() >= 2 && h.starts_with('[') && h.ends_with(']'))
+}
+
+fn credential_host_ok(h: &str) -> bool {
+    !h.contains('[') && !h.contains(']') && crate::host_url_value_policy::safe_host(h)
 }
 
 fn sq(s: &str) -> String {
@@ -139,10 +152,9 @@ pub fn known_hosts(recon: &str, endpoints: &[String]) -> Vec<String> {
         }
     }
     for e in endpoints {
-        if let Some(h) = sanitize_host(e.trim_start_matches("host:")).into() {
-            if !h.is_empty() && !out.contains(&h) {
-                out.push(h);
-            }
+        let h = e.trim_start_matches("host:");
+        if host_intent(h) && credential_host_ok(h) && !out.contains(&h.to_string()) {
+            out.push(h.to_string());
         }
     }
     out.truncate(20);
@@ -207,7 +219,7 @@ fn probe_command(c: &Credential, host: &str, service: &str, timeout_secs: u64) -
         // `X-Api-Key` header against a short list of common authenticated
         // endpoints. A 200 where an unauthenticated request would 401/403 is
         // the signal; it never guesses at a login form.
-        "bearer" if c.kind == "token" => Some((
+        "bearer" if c.kind == "token" && crate::host_url_value_policy::safe_token(&c.secret) => Some((
             "curl".into(),
             format!(
                 "for p in /api/me /api/user /api/v1/me /api/account /api/whoami /; do \
@@ -215,17 +227,11 @@ fn probe_command(c: &Credential, host: &str, service: &str, timeout_secs: u64) -
                    a=$(curl -s -o /dev/null -w '%{{http_code}}' -m {t} -H 'X-Api-Key: {sec}' \"https://{h}$p\" 2>&1); \
                    echo \"PATH=$p BEARER=$b APIKEY=$a\"; \
                  done",
-                t = timeout_secs, h = host, sec = sanitize_header_value(&c.secret),
+                t = timeout_secs, h = host, sec = &c.secret,
             ),
         )),
         _ => None,
     }
-}
-
-/// A token is already shape-validated by `parse_loot`; this only strips
-/// anything that would break out of the header value in the shell command.
-fn sanitize_header_value(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_graphic() && *c != '\'' && *c != '"').collect()
 }
 
 fn success_from_output(service: &str, out: &str) -> bool {
@@ -367,5 +373,58 @@ mod tests {
         let loot = verified_loot(&[r, unverified]);
         assert_eq!(loot.len(), 1);
         assert!(loot[0].contains("VERIFIED") && loot[0].contains("secret=S3cr3t!"));
+    }
+
+    #[tokio::test]
+    async fn parse_loot_rejects_hostile_and_bracketed_hosts_without_folding_or_spawning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rejected = [
+            "user:pass@evil.com;id",
+            "token:abcdefgh@$(id).com",
+            "user:pass@[fd00::1]",
+        ];
+        for row in rejected {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let drops = crate::drop_log::DropLog::new(tx);
+            let creds = parse_loot(&[row.to_string()], &drops);
+            assert!(creds.is_empty(), "{row} must not yield a probe credential");
+            assert_eq!(drops.count(), 1, "one drop for {row}");
+            drops.flush().await;
+            let expected = "dropped: unsafe host";
+            assert_eq!(rx.recv().await.as_deref(), Some(expected));
+            assert!(rx.try_recv().is_err(), "exactly one line for {row}");
+
+            let spawns = Arc::new(AtomicUsize::new(0));
+            for c in &creds {
+                for svc in services_for(c) {
+                    let s = spawns.clone();
+                    let _ = probe(c, "10.0.0.5", svc, 5, move |_cmd| {
+                        let s = s.clone();
+                        async move {
+                            s.fetch_add(1, Ordering::SeqCst);
+                            Some(String::new())
+                        }
+                    }).await;
+                }
+            }
+            assert_eq!(spawns.load(Ordering::SeqCst), 0, "zero runner calls for {row}");
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(tx);
+        let folded = parse_loot(&["user:pa@ss".to_string()], &drops);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].user, "user");
+        assert_eq!(folded[0].secret, "pa@ss");
+        assert_eq!(folded[0].host, "");
+
+        let accepted = parse_loot(&["user:pass@10.0.0.5".to_string()], &drops);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].user, "user");
+        assert_eq!(accepted[0].secret, "pass");
+        assert_eq!(accepted[0].host, "10.0.0.5");
+        assert_eq!(accepted[0].kind, "password");
     }
 }

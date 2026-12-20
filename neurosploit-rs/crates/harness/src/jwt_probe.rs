@@ -167,12 +167,6 @@ pub fn crack_weak_key(token: &str) -> Option<String> {
     None
 }
 
-/// A token is already shape-validated; strip only what would break out of
-/// the header value / shell quoting.
-fn sanitize_token(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_graphic() && *c != '\'' && *c != '"').collect()
-}
-
 fn field(line: &str, key: &str) -> Option<String> {
     line.split_whitespace().find_map(|tok| tok.strip_prefix(key)).map(|v| v.to_string())
 }
@@ -191,14 +185,17 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
-    let _ = drops;
+    if !crate::host_url_value_policy::safe_token(forged) {
+        drops.record(crate::drop_log::DropReason::UnsafeValue);
+        return None;
+    }
     let paths = AUTH_TEST_PATHS.join(" ");
     let cmd = format!(
         "for p in {paths}; do \
            c=$(curl -s -o /dev/null -w '%{{http_code}}' -m {t} -H 'Authorization: Bearer {tok}' \"https://{h}$p\" 2>&1); \
            echo \"PATH=$p CODE=$c\"; \
          done",
-        t = timeout_secs, h = host, tok = sanitize_token(forged)
+        t = timeout_secs, h = host, tok = forged
     );
     let out = runner(cmd).await?;
     Some(out.lines().any(|l| field(l, "CODE=").as_deref() == Some("200")))
@@ -404,5 +401,51 @@ mod tests {
         let facts = probe_all(&token, "10.0.0.5", 5, &drops, |_cmd| async { Some(String::new()) }).await.unwrap();
         assert!(facts.loot.iter().any(|l| l.contains("jwt-jku-jwk-injection") && l.contains("untested")));
         assert!(!facts.loot.iter().any(|l| l.contains("rs256-hs256-confusion") && l.contains("VERIFIED")));
+    }
+
+    #[tokio::test]
+    async fn test_forged_rejects_control_byte_tokens_before_any_transformation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        for bad in ["tok\nen", "tok\ren", "tok\0en"] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let drops = crate::drop_log::DropLog::new(tx);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let runner = move |_cmd: String| {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Some("PATH=/api/me CODE=403\n".to_string())
+                }
+            };
+            let result = test_forged(bad, "10.0.0.5", 5, &drops, &runner).await;
+            assert!(result.is_none(), "{bad:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "zero runner calls for {bad:?}");
+            assert_eq!(drops.count(), 1, "one drop for {bad:?}");
+            drops.flush().await;
+            assert_eq!(rx.recv().await.as_deref(), Some("dropped: unsafe value"));
+            assert!(rx.try_recv().is_err(), "exactly one line for {bad:?}");
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(tx);
+        let accepted = "tok'en\"with space$(id)";
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let s = seen.clone();
+        let runner = move |cmd: String| {
+            let s = s.clone();
+            async move {
+                s.lock().unwrap().push(cmd);
+                Some("PATH=/api/me CODE=403\n".to_string())
+            }
+        };
+        let result = test_forged(accepted, "10.0.0.5", 5, &drops, &runner).await;
+        assert_eq!(result, Some(false));
+        assert_eq!(drops.count(), 0);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains(accepted), "accepted token reaches runner byte-identical");
     }
 }

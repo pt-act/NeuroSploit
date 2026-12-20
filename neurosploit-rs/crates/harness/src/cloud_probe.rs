@@ -56,23 +56,29 @@ pub fn gcp_metadata_command(timeout: u64) -> String {
 }
 
 pub fn s3_bucket_acl_command(bucket: &str) -> String {
-    format!("curl -sI https://{}.s3.amazonaws.com/", sq_bare(bucket))
+    if !crate::host_url_value_policy::safe_host_name(bucket) {
+        return String::new();
+    }
+    format!("curl -sI https://{}.s3.amazonaws.com/", bucket)
 }
 
 pub fn azure_blob_anon_command(account: &str, container: &str) -> String {
+    if !crate::host_url_value_policy::safe_host_name(account)
+        || !crate::host_url_value_policy::safe_host_name(container)
+    {
+        return String::new();
+    }
     format!(
         "curl -sI 'https://{}.blob.core.windows.net/{}?restype=container&comp=list'",
-        sq_bare(account),
-        sq_bare(container)
+        account, container
     )
 }
 
 pub fn gcs_bucket_command(bucket: &str) -> String {
-    format!("curl -sI https://storage.googleapis.com/{}/", sq_bare(bucket))
-}
-
-fn sq_bare(s: &str) -> String {
-    s.replace(['\'', '"', ';', '&', '|', '$', '`', '(', ')', '{', '}'], "")
+    if !crate::host_url_value_policy::safe_host_name(bucket) {
+        return String::new();
+    }
+    format!("curl -sI https://storage.googleapis.com/{}/", bucket)
 }
 
 pub fn parse_imds_response(output: &str) -> Option<CloudProvider> {
@@ -243,6 +249,9 @@ where
         match target.provider {
             CloudProvider::Aws => {
                 let cmd = s3_bucket_acl_command(&target.name);
+                if cmd.is_empty() {
+                    continue;
+                }
                 if let Some(ref headers) = runner(cmd).await {
                     if let Some(status) = parse_http_status(headers) {
                         if status == 200 {
@@ -265,6 +274,9 @@ where
                 let parts: Vec<&str> = target.name.splitn(2, '/').collect();
                 if parts.len() == 2 {
                     let cmd = azure_blob_anon_command(parts[0], parts[1]);
+                    if cmd.is_empty() {
+                        continue;
+                    }
                     if let Some(ref headers) = runner(cmd).await {
                         if let Some(status) = parse_http_status(headers) {
                             if status == 200 {
@@ -282,6 +294,9 @@ where
             }
             CloudProvider::Gcp => {
                 let cmd = gcs_bucket_command(&target.name);
+                if cmd.is_empty() {
+                    continue;
+                }
                 if let Some(ref headers) = runner(cmd).await {
                     if let Some(status) = parse_http_status(headers) {
                         if status == 200 {
@@ -472,9 +487,25 @@ mod tests {
     }
 
     #[test]
-    fn test_sq_bare_sanitizes() {
-        assert_eq!(sq_bare("test;rm -rf"), "testrm -rf");
-        assert_eq!(sq_bare("clean-name"), "clean-name");
+    fn bucket_and_account_names_are_validated_not_rewritten() {
+        assert_eq!(
+            s3_bucket_acl_command("my-bucket"),
+            "curl -sI https://my-bucket.s3.amazonaws.com/"
+        );
+        assert_eq!(s3_bucket_acl_command("bad;name"), "");
+        assert_eq!(s3_bucket_acl_command("bad\"name"), "");
+        assert_eq!(
+            azure_blob_anon_command("myaccount", "mycontainer"),
+            "curl -sI 'https://myaccount.blob.core.windows.net/mycontainer?restype=container&comp=list'"
+                .replace("\\'", "'")
+                .as_str()
+        );
+        assert_eq!(azure_blob_anon_command("myaccount", "bad;container"), "");
+        assert_eq!(
+            gcs_bucket_command("my-gcs-bucket"),
+            "curl -sI https://storage.googleapis.com/my-gcs-bucket/"
+        );
+        assert_eq!(gcs_bucket_command("bad name"), "");
     }
 
     #[tokio::test]
