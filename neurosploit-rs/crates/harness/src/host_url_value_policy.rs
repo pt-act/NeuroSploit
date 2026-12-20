@@ -256,6 +256,14 @@ pub fn safe_arg_value(s: &str) -> bool {
     !s.contains('\0')
 }
 
+/// gf pattern name predicate: non-empty, bounded, simple name charset.
+pub(crate) fn safe_pat(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 64
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+}
+
 /// smbclient `-c` path/pattern component predicate.
 pub fn safe_remote_path(s: &str) -> bool {
     !s.is_empty()
@@ -657,5 +665,15 @@ mod tests {
         }
         assert!(safe_remote_path(&"a".repeat(255)));
         assert!(!safe_remote_path(&"a".repeat(256)));
+    }
+
+    #[test]
+    fn safe_pat_accepts_only_simple_pattern_tokens() {
+        for ok in ["php", "db_creds", "a.b-c+d", &"x".repeat(64)] {
+            assert!(safe_pat(ok), "{ok}");
+        }
+        for bad in ["", "a b", "a/b", "$(id)", "`id`", ";id", "a|b", "a'b", "a\"b", &"x".repeat(65)] {
+            assert!(!safe_pat(bad), "{bad:?}");
+        }
     }
 }

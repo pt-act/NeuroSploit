@@ -6,18 +6,18 @@
 
 /// Shell basenames rejected at the argv boundary.
 pub(crate) fn is_shell_basename(p: &str) -> bool {
-    let base = basename(p);
+    let Some(base) = basename(p) else { return false; };
     matches!(
-        base,
+        base.as_str(),
         "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "csh" | "tcsh" | "ash"
     )
 }
 
 /// Shell-dispatch wrapper basenames rejected at the argv boundary.
 pub(crate) fn is_exec_wrapper_basename(p: &str) -> bool {
-    let base = basename(p);
+    let Some(base) = basename(p) else { return false; };
     matches!(
-        base,
+        base.as_str(),
         "busybox"
             | "doas"
             | "env"
@@ -33,8 +33,11 @@ pub(crate) fn is_exec_wrapper_basename(p: &str) -> bool {
     )
 }
 
-fn basename(p: &str) -> &str {
-    p.rsplit('/').next().unwrap_or(p)
+fn basename(p: &str) -> Option<String> {
+    std::path::Path::new(p)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_lowercase())
 }
 
 /// `^[A-Za-z0-9._+-]{1,64}$` — bare program name accepted by argv exec.
@@ -66,6 +69,10 @@ mod tests {
         assert!(!is_shell_basename("shred"));
         assert!(!is_shell_basename("nmap"));
         assert!(!is_shell_basename("${SHELL}"));
+        for s in ["SH", "Bash", "/bin/SH", "/usr/bin/DASH"] {
+            assert!(is_shell_basename(s), "case-insensitive {s}");
+        }
+        assert!(is_shell_basename("sh/"));
     }
 
     #[test]
@@ -84,6 +91,9 @@ mod tests {
         }
         assert!(!is_exec_wrapper_basename("envsubst"));
         assert!(!is_exec_wrapper_basename("nmap"));
+        for w in ["ENV", "/usr/bin/Xargs", "Sudo", "PROXYCHAINS4"] {
+            assert!(is_exec_wrapper_basename(w), "case-insensitive {w}");
+        }
     }
 
     #[test]

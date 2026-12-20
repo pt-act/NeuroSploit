@@ -928,6 +928,7 @@ fn read_pid(path: &PathBuf) -> Option<i32> {
 }
 
 fn process_alive(pid: i32) -> bool {
+    // SEC-004 allowlist: liveness probe of a harness-spawned pid; no target data
     std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("kill -0 {pid} 2>/dev/null"))
@@ -937,6 +938,7 @@ fn process_alive(pid: i32) -> bool {
 }
 
 async fn run_sh(command: &str, timeout_secs: u64) -> Result<(i32, String), String> {
+    // SEC-004 allowlist: opt-in phish module out of scope for SEC-004a funnel
     let fut = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(command)

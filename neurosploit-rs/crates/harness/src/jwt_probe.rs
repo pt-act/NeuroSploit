@@ -171,6 +171,36 @@ fn field(line: &str, key: &str) -> Option<String> {
     line.split_whitespace().find_map(|tok| tok.strip_prefix(key)).map(|v| v.to_string())
 }
 
+pub(crate) fn https_url(
+    host: &str,
+    path: &str,
+    drops: &crate::drop_log::DropLog,
+) -> Option<String> {
+    if !crate::host_url_value_policy::safe_host(host) {
+        drops.record(crate::drop_log::DropReason::UnsafeHost);
+        return None;
+    }
+    let authority = match crate::host_url_value_policy::url_authority(host, None) {
+        Ok(a) => a,
+        Err(_) => {
+            drops.record(crate::drop_log::DropReason::UnsafeValue);
+            return None;
+        }
+    };
+    let url = format!("https://{authority}{path}");
+    if !crate::host_url_value_policy::safe_url(&url) {
+        drops.record(crate::drop_log::DropReason::UnsafeUrl);
+        return None;
+    }
+    Some(url)
+}
+
+fn code_is_200(out: &str) -> bool {
+    out.lines().any(|l| {
+        field(l, "CODE=").as_deref() == Some("200") || l.trim() == "200"
+    })
+}
+
 /// Replay a forged token against common authenticated endpoints; accepted
 /// (200) on any of them is the signal, the same bar `credtest`'s `bearer`
 /// service already uses.
@@ -182,35 +212,65 @@ async fn test_forged<F, Fut>(
     runner: &F,
 ) -> Option<bool>
 where
-    F: Fn(String) -> Fut,
+    F: Fn((String, Vec<String>)) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
     if !crate::host_url_value_policy::safe_token(forged) {
         drops.record(crate::drop_log::DropReason::UnsafeValue);
         return None;
     }
-    let paths = AUTH_TEST_PATHS.join(" ");
-    let cmd = format!(
-        "for p in {paths}; do \
-           c=$(curl -s -o /dev/null -w '%{{http_code}}' -m {t} -H 'Authorization: Bearer {tok}' \"https://{h}$p\" 2>&1); \
-           echo \"PATH=$p CODE=$c\"; \
-         done",
-        t = timeout_secs, h = host, tok = forged
-    );
-    let out = runner(cmd).await?;
-    Some(out.lines().any(|l| field(l, "CODE=").as_deref() == Some("200")))
+    if !crate::host_url_value_policy::safe_host(host) {
+        drops.record(crate::drop_log::DropReason::UnsafeHost);
+        return None;
+    }
+    let t = timeout_secs.to_string();
+    let header = format!("Authorization: Bearer {forged}");
+    let mut any = false;
+    for path in AUTH_TEST_PATHS {
+        let Some(url) = https_url(host, path, drops) else { continue };
+        let args = vec![
+            "-s".into(),
+            "-o".into(),
+            "/dev/null".into(),
+            "-w".into(),
+            "%{http_code}".into(),
+            "-m".into(),
+            t.clone(),
+            "-H".into(),
+            header.clone(),
+            url,
+        ];
+        if let Some(out) = runner(("curl".to_string(), args)).await {
+            any = true;
+            if code_is_200(&out) {
+                return Some(true);
+            }
+        }
+    }
+    any.then_some(false)
 }
 
 /// Fetch the server's public signing key / JWKS from the common paths.
 /// Returns the path it came from and the raw bytes.
-async fn fetch_pubkey<F, Fut>(host: &str, timeout_secs: u64, runner: &F) -> Option<(String, Vec<u8>)>
+async fn fetch_pubkey<F, Fut>(
+    host: &str,
+    timeout_secs: u64,
+    drops: &crate::drop_log::DropLog,
+    runner: &F,
+) -> Option<(String, Vec<u8>)>
 where
-    F: Fn(String) -> Fut,
+    F: Fn((String, Vec<String>)) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
+    if !crate::host_url_value_policy::safe_host(host) {
+        drops.record(crate::drop_log::DropReason::UnsafeHost);
+        return None;
+    }
+    let t = timeout_secs.to_string();
     for path in PUBKEY_PATHS {
-        let cmd = format!("curl -s -m {t} https://{h}{p} 2>&1", t = timeout_secs, h = host, p = path);
-        if let Some(out) = runner(cmd).await {
+        let Some(url) = https_url(host, path, drops) else { continue };
+        let args = vec!["-s".into(), "-m".into(), t.clone(), url];
+        if let Some(out) = runner(("curl".to_string(), args)).await {
             let trimmed = out.trim();
             if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().contains("not found") && !trimmed.starts_with("<!DOCTYPE") && !trimmed.starts_with("<html") {
                 return Some((path.to_string(), out.into_bytes()));
@@ -233,10 +293,9 @@ fn candidate_keys(raw: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Run every testable JWT attack against one token/host pair. `runner` is a
-/// shell-command executor (the same `recon_tool_timed`-bound closure
-/// `credtest`/`privesc` use) — every probe is `curl`, read/replay only,
-/// never destructive.
+/// Run every testable JWT attack against one token/host pair. `runner` is an
+/// argv executor bound to the funnel's argv boundary — every probe is `curl`,
+/// read/replay only, never destructive.
 pub async fn probe_all<F, Fut>(
     token: &str,
     host: &str,
@@ -245,10 +304,13 @@ pub async fn probe_all<F, Fut>(
     runner: F,
 ) -> Option<JwtFacts>
 where
-    F: Fn(String) -> Fut,
+    F: Fn((String, Vec<String>)) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
-    let _ = drops;
+    if !crate::host_url_value_policy::safe_host(host) {
+        drops.record(crate::drop_log::DropReason::UnsafeHost);
+        return None;
+    }
     let parts = parse_jwt(token)?;
     let mut facts = JwtFacts::default();
     let alg = parts.header.get("alg").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -275,7 +337,7 @@ where
     }
 
     if alg == "RS256" || alg == "RS384" || alg == "RS512" {
-        if let Some((src, key_bytes)) = fetch_pubkey(host, timeout_secs, &runner).await {
+        if let Some((src, key_bytes)) = fetch_pubkey(host, timeout_secs, drops, &runner).await {
             let mut header = parts.header.clone();
             if let Some(obj) = header.as_object_mut() {
                 obj.insert("alg".into(), Value::String("HS256".into()));
@@ -378,8 +440,8 @@ mod tests {
         let token = sign_hs256(&serde_json::json!({"alg":"HS256"}), &serde_json::json!({"sub":"bob","role":"user"}), b"Xk9#mZ2Q!vT7pR4w");
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let drops = crate::drop_log::DropLog::new(tx);
-        let facts = probe_all(&token, "10.0.0.5", 5, &drops, |cmd| async move {
-            if cmd.contains("alg") || true { Some("PATH=/api/me CODE=200\n".to_string()) } else { None }
+        let facts = probe_all(&token, "10.0.0.5", 5, &drops, |(_p, _a): (String, Vec<String>)| async move {
+            Some("200".to_string())
         }).await.unwrap();
         assert!(facts.loot.iter().any(|l| l.contains("jwt-alg-none") && l.contains("VERIFIED")));
     }
@@ -389,7 +451,7 @@ mod tests {
         let token = sign_hs256(&serde_json::json!({"alg":"HS256"}), &serde_json::json!({"sub":"bob"}), b"Xk9#mZ2Q!vT7pR4w");
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let drops = crate::drop_log::DropLog::new(tx);
-        let facts = probe_all(&token, "10.0.0.5", 5, &drops, |_cmd| async { Some("PATH=/api/me CODE=403\n".to_string()) }).await;
+        let facts = probe_all(&token, "10.0.0.5", 5, &drops, |(_p, _a): (String, Vec<String>)| async { Some("403".to_string()) }).await;
         assert!(facts.is_none());
     }
 
@@ -398,7 +460,7 @@ mod tests {
         let token = sign_hs256(&serde_json::json!({"alg":"RS256"}), &serde_json::json!({"sub":"bob"}), b"irrelevant-for-rs256-shape-test");
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let drops = crate::drop_log::DropLog::new(tx);
-        let facts = probe_all(&token, "10.0.0.5", 5, &drops, |_cmd| async { Some(String::new()) }).await.unwrap();
+        let facts = probe_all(&token, "10.0.0.5", 5, &drops, |(_p, _a): (String, Vec<String>)| async { Some(String::new()) }).await.unwrap();
         assert!(facts.loot.iter().any(|l| l.contains("jwt-jku-jwk-injection") && l.contains("untested")));
         assert!(!facts.loot.iter().any(|l| l.contains("rs256-hs256-confusion") && l.contains("VERIFIED")));
     }
@@ -413,11 +475,11 @@ mod tests {
             let drops = crate::drop_log::DropLog::new(tx);
             let calls = Arc::new(AtomicUsize::new(0));
             let c = calls.clone();
-            let runner = move |_cmd: String| {
+            let runner = move |(_p, _a): (String, Vec<String>)| {
                 let c = c.clone();
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);
-                    Some("PATH=/api/me CODE=403\n".to_string())
+                    Some("403".to_string())
                 }
             };
             let result = test_forged(bad, "10.0.0.5", 5, &drops, &runner).await;
@@ -432,20 +494,68 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let drops = crate::drop_log::DropLog::new(tx);
         let accepted = "tok'en\"with space$(id)";
-        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
         let s = seen.clone();
-        let runner = move |cmd: String| {
+        let runner = move |(p, args): (String, Vec<String>)| {
             let s = s.clone();
             async move {
-                s.lock().unwrap().push(cmd);
-                Some("PATH=/api/me CODE=403\n".to_string())
+                assert_eq!(p, "curl");
+                s.lock().unwrap().push(args);
+                Some("403".to_string())
             }
         };
         let result = test_forged(accepted, "10.0.0.5", 5, &drops, &runner).await;
         assert_eq!(result, Some(false));
         assert_eq!(drops.count(), 0);
         let calls = seen.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].contains(accepted), "accepted token reaches runner byte-identical");
+        assert_eq!(calls.len(), AUTH_TEST_PATHS.len());
+        for (a, path) in calls.iter().zip(AUTH_TEST_PATHS.iter()) {
+            let h = a.iter().find(|v| v.starts_with("Authorization: Bearer ")).unwrap();
+            assert_eq!(h, &format!("Authorization: Bearer {accepted}"));
+            assert!(a.iter().any(|v| v == &format!("https://10.0.0.5{path}")), "{a:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sec004a_probe_tests {
+    use super::*;
+
+    #[test]
+    fn jwt_probe_argv_preserves_the_token_verbatim() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(tx);
+        let token = "tok.-_+/=;$(id)`x`";
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let seen_c = seen.clone();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let accepted = rt.block_on(test_forged(token, "10.0.0.5", 5, &drops, &move |(program, args)| {
+            let seen = seen_c.clone();
+            async move {
+                assert_eq!(program, "curl");
+                seen.lock().unwrap().push(args);
+                Some("CODE=403".to_string())
+            }
+        }));
+        assert_eq!(accepted, Some(false));
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), AUTH_TEST_PATHS.len());
+        let header = format!("Authorization: Bearer {token}");
+        for (args, path) in calls.iter().zip(AUTH_TEST_PATHS.iter()) {
+            assert_eq!(args.iter().filter(|a| **a == header).count(), 1);
+            assert!(args.contains(&format!("https://10.0.0.5{path}")));
+        }
+        assert_eq!(drops.count(), 0);
+
+        let rejected = "tok\nen";
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = spawned.clone();
+        let out = rt.block_on(test_forged(rejected, "10.0.0.5", 5, &drops, &move |_cmd| {
+            let s = s.clone();
+            async move { s.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Some("CODE=200".to_string()) }
+        }));
+        assert_eq!(out, None);
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(drops.count(), 1);
     }
 }

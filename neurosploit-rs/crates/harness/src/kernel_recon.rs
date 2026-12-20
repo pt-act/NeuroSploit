@@ -17,27 +17,75 @@ use crate::creds::Ssh;
 use crate::types::RunConfig;
 use tokio::sync::mpsc::Sender;
 
-fn sq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Build one non-interactive SSH command, or `None` when host/user is missing.
-fn ssh_command(ssh: &Ssh, remote_cmd: &str) -> Option<String> {
+/// Build one non-interactive SSH argv, or `None` when host/user is missing or a
+/// value is rejected by the 004c policy.
+pub(crate) fn ssh_argv(
+    ssh: &Ssh,
+    remote_cmd: &str,
+    drops: &crate::drop_log::DropLog,
+) -> Option<(String, Vec<String>)> {
     let host = ssh.host.trim();
-    if host.is_empty() || ssh.user.trim().is_empty() {
+    let user = ssh.user.trim();
+    if host.is_empty() || user.is_empty() {
         return None;
     }
-    let port = if ssh.port.trim().is_empty() { "22".to_string() } else { ssh.port.clone() };
-    let target = format!("{}@{}", sq(&ssh.user), sq(host));
-    let base = format!("ssh -p {port} -o StrictHostKeyChecking=no -o BatchMode=no -o ConnectTimeout=10 {target}");
-    Some(if !ssh.key.trim().is_empty() {
-        format!("{base} -i {} {}", sq(&ssh.key), sq(remote_cmd))
+    if !crate::host_url_value_policy::safe_host(host) {
+        crate::host_url_value_policy::reject(drops, crate::drop_log::DropReason::UnsafeHost);
+        return None;
+    }
+    let port_raw = if ssh.port.trim().is_empty() { "22".to_string() } else { ssh.port.trim().to_string() };
+    if port_raw.is_empty() || !port_raw.bytes().all(|b| b.is_ascii_digit()) {
+        crate::host_url_value_policy::reject(drops, crate::drop_log::DropReason::UnsafeValue);
+        return None;
+    }
+    let Ok(port_num) = port_raw.parse::<u16>() else {
+        crate::host_url_value_policy::reject(drops, crate::drop_log::DropReason::UnsafeValue);
+        return None;
+    };
+    let (host_part, port_num) = match crate::host_url_value_policy::host_and_port(host, Some(port_num)) {
+        Ok((h, p)) => (h, p.unwrap_or(port_num)),
+        Err(_) => {
+            crate::host_url_value_policy::reject(drops, crate::drop_log::DropReason::UnsafeValue);
+            return None;
+        }
+    };
+    if !crate::host_url_value_policy::safe_arg_value(user)
+        || !crate::host_url_value_policy::safe_arg_value(remote_cmd)
+        || !crate::host_url_value_policy::safe_arg_value(&ssh.key)
+        || !crate::host_url_value_policy::safe_arg_value(&ssh.password)
+    {
+        crate::host_url_value_policy::reject(drops, crate::drop_log::DropReason::UnsafeValue);
+        return None;
+    }
+    let target = format!("{}@{}", user, crate::host_url_value_policy::host_arg(&host_part));
+    let port = port_num.to_string();
+    let mut ssh_args = vec![
+        "-p".into(),
+        port,
+        "-o".into(),
+        "StrictHostKeyChecking=no".into(),
+        "-o".into(),
+        "BatchMode=no".into(),
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+    ];
+    if !ssh.key.trim().is_empty() {
+        ssh_args.push("-i".into());
+        ssh_args.push(ssh.key.clone());
+        ssh_args.push(target);
+        ssh_args.push(remote_cmd.to_string());
+        Some(("ssh".into(), ssh_args))
     } else if !ssh.password.trim().is_empty() {
-        format!("sshpass -p {} {base} {}", sq(&ssh.password), sq(remote_cmd))
+        ssh_args.push(target);
+        ssh_args.push(remote_cmd.to_string());
+        let mut args = vec!["-p".into(), ssh.password.clone(), "ssh".into()];
+        args.extend(ssh_args);
+        Some(("sshpass".into(), args))
     } else {
-        // Key-based auth via agent, or passwordless — still worth trying once.
-        format!("{base} {}", sq(remote_cmd))
-    })
+        ssh_args.push(target);
+        ssh_args.push(remote_cmd.to_string());
+        Some(("ssh".into(), ssh_args))
+    }
 }
 
 /// Read-only recon commands, run as ONE ssh session (fewer connections, and the
@@ -67,9 +115,23 @@ pub async fn linux_kernel_facts(
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> String {
     let cfg = cfg.clone();
-    linux_kernel_facts_with(ssh, tx, cancel, move |cmd, secs| {
+    let cancel_run = cancel.clone();
+    linux_kernel_facts_with(ssh, tx, cancel, move |(program, args), secs| {
         let cfg = cfg.clone();
-        async move { crate::pipeline::recon_tool_timed(&cfg, "ssh", &cmd, secs).await }
+        let cancel = cancel_run.clone();
+        async move {
+            let drops = crate::drop_log::DropLog::new(tokio::sync::mpsc::channel(8).0);
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            crate::recon_funnel::recon_exec(
+                &cfg,
+                &program,
+                &args,
+                crate::sandbox::StderrMode::Merge,
+                std::time::Duration::from_secs(secs),
+                &cancel,
+                &drops,
+            ).await
+        }
     }).await
 }
 
@@ -80,12 +142,13 @@ async fn linux_kernel_facts_with<F, Fut>(
     runner: F,
 ) -> String
 where
-    F: Fn(String, u64) -> Fut,
+    F: Fn((String, Vec<String>), u64) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
     if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
     let _ = tx.send(format!("🐧 kernel recon: connecting to {}@{} over SSH (read-only)…", ssh.user, ssh.host)).await;
-    let Some(cmd) = ssh_command(ssh, RECON_BUNDLE) else {
+    let drops = crate::drop_log::DropLog::new(tokio::sync::mpsc::channel(8).0);
+    let Some(cmd) = ssh_argv(ssh, RECON_BUNDLE, &drops) else {
         return String::new();
     };
     let Some(out) = runner(cmd, 45).await else {
@@ -121,7 +184,7 @@ mod tests {
         let pre = std::sync::Arc::new(AtomicBool::new(true));
         let pre_spawns = std::sync::Arc::new(AtomicUsize::new(0));
         let s = pre_spawns.clone();
-        let out = linux_kernel_facts_with(&ssh, &tx, &pre, move |_c, _t| {
+        let out = linux_kernel_facts_with(&ssh, &tx, &pre, move |(_p, _a), _t| {
             let s = s.clone();
             async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
         }).await;
@@ -133,7 +196,7 @@ mod tests {
         let s = spawns.clone();
         let c = cancel.clone();
         let started = std::time::Instant::now();
-        let out = linux_kernel_facts_with(&ssh, &tx, &cancel, move |_c, _t| {
+        let out = linux_kernel_facts_with(&ssh, &tx, &cancel, move |(_p, _a), _t| {
             let s = s.clone();
             let c = c.clone();
             async move {
@@ -158,16 +221,17 @@ mod tests {
     #[test]
     fn password_auth_uses_sshpass_and_never_logs_the_password_in_the_wrong_place() {
         // The password must be passed to sshpass, not interpolated into the
-        // remote command string (which would leak it into shell history / ps
+        // remote command element (which would leak it into shell history / ps
         // on a shared jump host).
         let ssh = Ssh { host: "10.0.0.5".into(), port: "22".into(), user: "root".into(), password: "S3cr3t".into(), key: String::new() };
-        // Build the same way ssh_run does, without actually connecting.
-        let built = format!(
-            "sshpass -p {} ssh -p 22 -o StrictHostKeyChecking=no -o BatchMode=no -o ConnectTimeout=10 {}@{} {}",
-            sq(&ssh.password), sq(&ssh.user), sq(&ssh.host), sq("echo hi")
-        );
-        assert!(built.starts_with("sshpass -p 'S3cr3t' ssh"));
-        assert!(!built[built.find("echo hi").unwrap()..].contains("S3cr3t"));
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(tx);
+        let (program, args) = ssh_argv(&ssh, "echo hi", &drops).unwrap();
+        assert_eq!(program, "sshpass");
+        assert_eq!(&args[..2], &["-p".to_string(), "S3cr3t".to_string()]);
+        assert_eq!(args[2], "ssh");
+        assert_eq!(args.last().map(String::as_str), Some("echo hi"));
+        assert!(!args.last().unwrap().contains("S3cr3t"));
     }
 
     #[test]
@@ -177,5 +241,35 @@ mod tests {
         // ssh_run's branch order: key first. Covered functionally in the no-host test
         // above for the gating path; here we just assert the precedence data shape.
         assert_eq!(ssh.key, "/home/op/id_rsa");
+    }
+}
+
+#[cfg(test)]
+mod sec004a_probe_tests {
+    use super::*;
+
+    #[test]
+    fn kernel_recon_ssh_argv_places_password_and_remote_command_verbatim() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(tx);
+        let user = "ro ot;$(id)`x`";
+        let password = "p a s s;$(id)`x`";
+        let remote = "echo 'remote;$(id)'; uname -a | head -1";
+        let ssh = Ssh { host: "10.0.0.5".into(), port: "22".into(), user: user.into(), password: password.into(), key: String::new() };
+        let (program, args) = ssh_argv(&ssh, remote, &drops).unwrap();
+        assert_eq!(program, "sshpass");
+        assert_eq!(&args[..3], &["-p".to_string(), password.to_string(), "ssh".to_string()]);
+        assert_eq!(args.last().unwrap(), remote, "remote script stays one argv element");
+        assert!(!args.last().unwrap().contains(password));
+        assert!(args.contains(&format!("{user}@10.0.0.5")));
+        assert_eq!(args.iter().filter(|a| *a == password).count(), 1);
+
+        let key_ssh = Ssh { host: "h.example".into(), port: "2222".into(), user: user.into(), password: password.into(), key: "/keys/my id;$(id)".into() };
+        let (program, args) = ssh_argv(&key_ssh, remote, &drops).unwrap();
+        assert_eq!(program, "ssh");
+        assert_eq!(args.iter().filter(|a| *a == remote).count(), 1);
+        assert!(args.contains(&"/keys/my id;$(id)".to_string()));
+        assert!(args.contains(&"2222".to_string()));
+        assert_eq!(drops.count(), 0);
     }
 }

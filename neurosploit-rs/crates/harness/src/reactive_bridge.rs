@@ -15,7 +15,9 @@ use crate::agents::Library;
 use futures::FutureExt;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
 /// Extract operator constraints from run config (same logic as pipeline's private helper).
@@ -597,7 +599,7 @@ pub async fn run_reactive(
             let _ = tx.send(format!("[reactive] {}", crate::probe::probe_summary(&p))).await;
             measured.push_str(&measured_block(&p));
         } else {
-            measured.push_str(&crate::svc_probe::scan_enrich_and_lookup(&cfg, &host, &tx, &cancel).await);
+            measured.push_str(&crate::svc_probe::scan_enrich_and_lookup(&cfg, &host, &tx, &cancel, &drops).await);
         }
         // Same deterministic kernel/binary pass run_host does, when the
         // operator supplied authorized SSH/Windows credentials.
@@ -725,47 +727,55 @@ pub async fn run_reactive(
         let _ = tx.send("[reactive] running deterministic probes...".into()).await;
         let probe_timeout: u64 = 15;
 
-        // Shell runner for deterministic probes (no LLM, just command execution)
-        let cancel_rc = cancel.clone();
-        let run_cmd = move |cmd: String| {
-            let cancel = cancel_rc.clone();
-            async move {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-                let mut c = tokio::process::Command::new("sh");
-                c.arg("-c").arg(&cmd)
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                let mut guard = crate::spawn_guard::spawn_guarded(&mut c).ok()?;
-                let child = guard.take_child()?;
-                let out = match tokio::time::timeout(
-                    std::time::Duration::from_secs(probe_timeout + 5),
-                    child.wait_with_output(),
-                ).await {
-                    Ok(Ok(o)) => { guard.disarm(); o }
-                    _ => return None,
-                };
-                if out.status.success() || !out.stdout.is_empty() {
-                    Some(String::from_utf8_lossy(&out.stdout).to_string())
-                } else {
-                    None
+        let probe_budget = Duration::from_secs(probe_timeout + 5);
+        let run_argv = {
+            let (cfg, cancel, drops) = (cfg.clone(), cancel.clone(), drops.clone());
+            move |(program, args): (String, Vec<String>)| {
+                let (cfg, cancel, drops) = (cfg.clone(), cancel.clone(), drops.clone());
+                async move {
+                    if cancel.load(Ordering::Relaxed) { return None; }
+                    crate::recon_funnel::recon_exec(
+                        &cfg,
+                        &program,
+                        &args,
+                        crate::sandbox::StderrMode::Captured,
+                        probe_budget,
+                        &cancel,
+                        &drops,
+                    ).await
+                }
+            }
+        };
+        let run_tls = {
+            let (cfg, cancel, drops) = (cfg.clone(), cancel.clone(), drops.clone());
+            move |call: crate::ssl_probe::TlsCall| {
+                let (cfg, cancel, drops) = (cfg.clone(), cancel.clone(), drops.clone());
+                async move {
+                    if cancel.load(Ordering::Relaxed) { return None; }
+                    let mode = if call.merge {
+                        crate::sandbox::StderrMode::Merge
+                    } else {
+                        crate::sandbox::StderrMode::Captured
+                    };
+                    crate::recon_funnel::recon_pipe(
+                        &cfg,
+                        &call.stages,
+                        call.stdin.as_deref(),
+                        mode,
+                        probe_budget,
+                        &cancel,
+                        &drops,
+                    ).await
                 }
             }
         };
 
-        // Extract domain from target (strip scheme/port/path)
-        let domain = cfg.target
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .split('/')
-            .next()
-            .unwrap_or(&cfg.target)
-            .split(':')
-            .next()
-            .unwrap_or(&cfg.target);
+        // Extract domain from target (strip scheme/port/path, bracket IPv6 once)
+        let domain = crate::scope::host_of(&cfg.target);
 
         // 1. DNS probe
         let _ = tx.send("[reactive] probe: dns...".into()).await;
-        let dns_facts = crate::dns_probe::probe_dns(domain, &[], probe_timeout, &run_cmd).await;
+        let dns_facts = crate::dns_probe::probe_dns(&domain, &[], probe_timeout, &drops, &run_argv).await;
         probe_loot.extend(dns_facts.loot.clone());
         if !dns_facts.evidence.is_empty() {
             probe_evidence.push(format!("[DNS]\n{}", dns_facts.evidence));
@@ -775,7 +785,7 @@ pub async fn run_reactive(
         // 2. TLS/SSL probe on common ports
         let _ = tx.send("[reactive] probe: tls/ssl...".into()).await;
         let tls_ports: Vec<u16> = vec![443, 8443];
-        let tls_facts = crate::ssl_probe::probe_tls(domain, &tls_ports, probe_timeout, &run_cmd).await;
+        let tls_facts = crate::ssl_probe::probe_tls(&domain, &tls_ports, probe_timeout, &drops, &run_tls).await;
         probe_loot.extend(tls_facts.loot.clone());
         if !tls_facts.evidence.is_empty() {
             probe_evidence.push(format!("[TLS]\n{}", tls_facts.evidence));
@@ -784,7 +794,7 @@ pub async fn run_reactive(
 
         // 3. Cloud probe
         let _ = tx.send("[reactive] probe: cloud metadata...".into()).await;
-        let cloud_facts = crate::cloud_probe::probe_cloud(domain, &recon_text, probe_timeout, &run_cmd).await;
+        let cloud_facts = crate::cloud_probe::probe_cloud(&domain, &recon_text, probe_timeout, &drops, &run_argv).await;
         probe_loot.extend(cloud_facts.loot.clone());
         if !cloud_facts.evidence.is_empty() {
             probe_evidence.push(format!("[CLOUD]\n{}", cloud_facts.evidence));
@@ -793,8 +803,24 @@ pub async fn run_reactive(
 
         // 4. GraphQL probe — look for /graphql endpoints in recon
         let mut gql_urls: Vec<String> = Vec::new();
-        for scheme in &["https", "http"] {
-            gql_urls.push(format!("{}://{}/graphql", scheme, domain));
+        if crate::host_url_value_policy::safe_host(&domain) {
+            match crate::host_url_value_policy::url_authority(&domain, None) {
+                Ok(auth) => {
+                    for scheme in &["https", "http"] {
+                        let url = format!("{scheme}://{auth}/graphql");
+                        if crate::host_url_value_policy::safe_url(&url) {
+                            gql_urls.push(url);
+                        } else {
+                            crate::host_url_value_policy::reject(&drops, crate::drop_log::DropReason::UnsafeUrl);
+                        }
+                    }
+                }
+                Err(_) => {
+                    crate::host_url_value_policy::reject(&drops, crate::drop_log::DropReason::UnsafeValue);
+                }
+            }
+        } else {
+            crate::host_url_value_policy::reject(&drops, crate::drop_log::DropReason::UnsafeHost);
         }
         // Also scan recon text for GraphQL endpoint hints
         for line in recon_text.lines() {
@@ -811,7 +837,7 @@ pub async fn run_reactive(
         gql_urls.dedup();
         if !gql_urls.is_empty() {
             let _ = tx.send(format!("[reactive] probe: graphql ({} endpoints)...", gql_urls.len())).await;
-            let gql_facts = crate::graphql_probe::probe_graphql(&gql_urls, probe_timeout, &run_cmd).await;
+            let gql_facts = crate::graphql_probe::probe_graphql(&gql_urls, probe_timeout, &drops, &run_argv).await;
             probe_loot.extend(gql_facts.loot.clone());
             if !gql_facts.evidence.is_empty() {
                 probe_evidence.push(format!("[GRAPHQL]\n{}", gql_facts.evidence));
@@ -1518,10 +1544,21 @@ async fn ladder_step(
     cancel: &Arc<std::sync::atomic::AtomicBool>,
     drops: &crate::drop_log::DropLog,
 ) -> Vec<String> {
-    let cfg_run = cfg.clone();
-    ladder_step_with(cfg, book, loot, tx, cancel, drops, move |tool, cmd, secs| {
-        let cfg = cfg_run.clone();
-        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
+    let (cfg_run, cancel_run, drops_run) = (cfg.clone(), cancel.clone(), drops.clone());
+    ladder_step_with(cfg, book, loot, tx, cancel, drops, move |(program, args), secs| {
+        let (cfg, cancel, drops) = (cfg_run.clone(), cancel_run.clone(), drops_run.clone());
+        async move {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            crate::recon_funnel::recon_exec(
+                &cfg,
+                &program,
+                &args,
+                crate::sandbox::StderrMode::Captured,
+                std::time::Duration::from_secs(secs),
+                &cancel,
+                &drops,
+            ).await
+        }
     }).await
 }
 
@@ -1535,7 +1572,7 @@ async fn ladder_step_with<F, Fut>(
     runner: F,
 ) -> Vec<String>
 where
-    F: Fn(String, String, u64) -> Fut + Clone,
+    F: Fn((String, Vec<String>), u64) -> Fut + Clone,
     Fut: std::future::Future<Output = Option<String>>,
 {
     // `--offline` means no packets. A credential probe is a connection.
@@ -1581,12 +1618,12 @@ where
                 let secs = 15u64;
                 let cancel_probe = cancel.clone();
                 let runner_probe = runner.clone();
-                if let Some(r) = crate::credtest::probe(c, h, svc, secs, |cmd| {
+                if let Some(r) = crate::credtest::probe(c, h, svc, secs, drops, |cmd| {
                     let cancel_probe = cancel_probe.clone();
                     let runner_probe = runner_probe.clone();
                     async move {
                         if cancel_probe.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-                        runner_probe("sh".to_string(), cmd, secs + 5).await
+                        runner_probe(cmd, secs + 5).await
                     }
                 })
                 .await
@@ -1673,22 +1710,22 @@ where
         let cancel_priv = cancel.clone();
         let runner_priv = runner.clone();
         let facts = if r.service == "ssh" {
-            crate::privesc::linux_privesc(&r.credential, &r.host, secs, |cmd| {
+            crate::privesc::linux_privesc(&r.credential, &r.host, secs, drops, |cmd| {
                 let cancel_priv = cancel_priv.clone();
                 let runner_priv = runner_priv.clone();
                 async move {
                     if cancel_priv.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-                    runner_priv("sh".to_string(), cmd, secs + 5).await
+                    runner_priv(cmd, secs + 5).await
                 }
             })
             .await
         } else {
-            crate::privesc::windows_privesc(&r.credential, &r.host, secs, |cmd| {
+            crate::privesc::windows_privesc(&r.credential, &r.host, secs, drops, |cmd| {
                 let cancel_priv = cancel_priv.clone();
                 let runner_priv = runner_priv.clone();
                 async move {
                     if cancel_priv.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-                    runner_priv("sh".to_string(), cmd, secs + 5).await
+                    runner_priv(cmd, secs + 5).await
                 }
             })
             .await
@@ -2279,7 +2316,7 @@ mod sec004b_cancel_tests {
         let pre = Arc::new(AtomicBool::new(true));
         let pre_spawns = Arc::new(AtomicUsize::new(0));
         let s = pre_spawns.clone();
-        let out = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &pre, &drops, move |_t, _c, _s| {
+        let out = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &pre, &drops, move |_tup, _s| {
             let s = s.clone();
             async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
         }).await;
@@ -2291,7 +2328,7 @@ mod sec004b_cancel_tests {
         let s = spawns.clone();
         let c = cancel.clone();
         let started = std::time::Instant::now();
-        let _ = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &cancel, &drops, move |_t, _cmd, _s| {
+        let _ = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &cancel, &drops, move |_tup, _s| {
             let s = s.clone();
             let c = c.clone();
             async move {
@@ -2319,11 +2356,12 @@ mod sec004b_cancel_tests {
         let ps = priv_spawns.clone();
         let c = cancel.clone();
         let started = std::time::Instant::now();
-        let _ = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &cancel, &drops, move |_t, cmd, _s| {
+        let _ = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &cancel, &drops, move |(program, args), _s| {
             let cs = cs.clone();
             let ps = ps.clone();
             let c = c.clone();
             async move {
+                let cmd = format!("{program} {}", args.join(" "));
                 if cmd.to_ascii_lowercase().contains("ns_auth_ok") {
                     cs.fetch_add(1, Ordering::SeqCst);
                     return Some("NS_AUTH_OK".to_string());

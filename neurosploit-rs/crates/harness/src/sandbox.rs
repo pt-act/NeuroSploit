@@ -519,7 +519,7 @@ impl Sandbox {
     /// already-running container is a no-op, so the pipeline can call it freely.
     /// Is the container ENGINE (daemon) responsive? `<bin> info` only succeeds
     /// when the daemon is up — the binary being installed is not enough.
-    async fn engine_up(&self) -> bool {
+    pub(crate) async fn engine_up(&self) -> bool {
         run(self.runtime.bin(), &["info"], Duration::from_secs(10)).await
             .map(|o| o.code == 0).unwrap_or(false)
     }
@@ -683,7 +683,7 @@ impl Sandbox {
         Ok(format!("started {} container `{}` from {}", self.runtime.bin(), self.cfg.name, self.cfg.image))
     }
 
-    async fn image_present(&self) -> bool {
+    pub(crate) async fn image_present(&self) -> bool {
         run(self.runtime.bin(), &["image", "inspect", &self.cfg.image], Duration::from_secs(15)).await
             .map(|o| o.code == 0)
             .unwrap_or(false)

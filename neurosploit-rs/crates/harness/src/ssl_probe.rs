@@ -67,43 +67,149 @@ pub struct TlsFacts {
 // Command builders
 // ---------------------------------------------------------------------------
 
-pub fn openssl_connect_command(host: &str, port: u16, sni: Option<&str>) -> String {
-    let servername = sni.unwrap_or(host);
-    format!(
-        "echo | openssl s_client -connect {host}:{port} -servername {servername} 2>/dev/null"
-    )
+use crate::drop_log::{DropLog, DropReason};
+use crate::host_url_value_policy::{
+    host_and_port, host_arg, reject, safe_host, safe_url, url_authority,
+};
+
+fn conn_authority(host: &str, port: u16, drops: &DropLog) -> Option<String> {
+    if !safe_host(host) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    match url_authority(host, Some(port)) {
+        Ok(a) => Some(a),
+        Err(_) => {
+            reject(drops, DropReason::UnsafeValue);
+            None
+        }
+    }
 }
 
-pub fn cert_text_command(host: &str, port: u16) -> String {
-    format!(
-        "echo | openssl s_client -connect {host}:{port} -servername {host} 2>/dev/null | openssl x509 -text -noout 2>/dev/null"
-    )
+fn server_name(host: &str, sni: Option<&str>, drops: &DropLog) -> Option<String> {
+    let src = sni.unwrap_or(host);
+    if !safe_host(src) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let (h, _) = host_and_port(src, None).ok()?;
+    Some(host_arg(&h))
 }
 
-pub fn check_protocol_command(host: &str, port: u16, protocol: &str) -> String {
+pub fn openssl_connect_command(
+    host: &str,
+    port: u16,
+    sni: Option<&str>,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    let authority = conn_authority(host, port, drops)?;
+    let servername = server_name(host, sni, drops)?;
+    Some((
+        "openssl",
+        vec![
+            "s_client".into(),
+            "-connect".into(),
+            authority,
+            "-servername".into(),
+            servername,
+        ],
+    ))
+}
+
+pub fn cert_text_command(
+    host: &str,
+    port: u16,
+    drops: &DropLog,
+) -> Option<Vec<(&'static str, Vec<String>)>> {
+    let authority = conn_authority(host, port, drops)?;
+    let servername = server_name(host, None, drops)?;
+    Some(vec![
+        (
+            "openssl",
+            vec![
+                "s_client".into(),
+                "-connect".into(),
+                authority,
+                "-servername".into(),
+                servername,
+            ],
+        ),
+        ("openssl", vec!["x509".into(), "-text".into(), "-noout".into()]),
+    ])
+}
+
+pub fn check_protocol_command(
+    host: &str,
+    port: u16,
+    protocol: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
     let flag = match protocol {
         "ssl3" => "-ssl3",
         "tls1" => "-tls1",
         "tls1_1" => "-tls1_1",
         "tls1_2" => "-tls1_2",
         "tls1_3" => "-tls1_3",
-        other => other,
+        _ => {
+            reject(drops, DropReason::UnsafeValue);
+            return None;
+        }
     };
-    format!(
-        "echo | openssl s_client -connect {host}:{port} {flag} 2>&1"
-    )
+    let authority = conn_authority(host, port, drops)?;
+    Some((
+        "openssl",
+        vec![
+            "s_client".into(),
+            "-connect".into(),
+            authority,
+            flag.into(),
+        ],
+    ))
 }
 
-pub fn hsts_check_command(host: &str, port: u16) -> String {
-    format!(
-        "curl -sI https://{host}:{port}/ 2>/dev/null | grep -i strict-transport"
-    )
+pub fn hsts_check_command(
+    host: &str,
+    port: u16,
+    drops: &DropLog,
+) -> Option<Vec<(&'static str, Vec<String>)>> {
+    let authority = conn_authority(host, port, drops)?;
+    let url = format!("https://{authority}/");
+    if !safe_url(&url) {
+        reject(drops, DropReason::UnsafeUrl);
+        return None;
+    }
+    Some(vec![
+        ("curl", vec!["-sI".into(), url]),
+        ("grep", vec!["-i".into(), "strict-transport".into()]),
+    ])
 }
 
-pub fn cert_chain_command(host: &str, port: u16) -> String {
-    format!(
-        "echo | openssl s_client -connect {host}:{port} -servername {host} -showcerts 2>/dev/null"
-    )
+pub fn cert_chain_command(
+    host: &str,
+    port: u16,
+    drops: &DropLog,
+) -> Option<Vec<(&'static str, Vec<String>)>> {
+    let authority = conn_authority(host, port, drops)?;
+    let servername = server_name(host, None, drops)?;
+    Some(vec![(
+        "openssl",
+        vec![
+            "s_client".into(),
+            "-connect".into(),
+            authority,
+            "-servername".into(),
+            servername,
+            "-showcerts".into(),
+        ],
+    )])
+}
+
+/// One TLS probe step: argv-only stages executed through `recon_pipe`.
+#[derive(Debug, Clone)]
+pub(crate) struct TlsCall {
+    pub stages: Vec<(&'static str, Vec<String>)>,
+    pub stdin: Option<Vec<u8>>,
+    pub merge: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -367,10 +473,11 @@ pub async fn probe_tls<F, Fut>(
     host: &str,
     ports: &[u16],
     _timeout_secs: u64,
+    drops: &DropLog,
     runner: F,
 ) -> TlsFacts
 where
-    F: Fn(String) -> Fut,
+    F: Fn(TlsCall) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
     let mut facts = TlsFacts::default();
@@ -383,8 +490,11 @@ where
         };
 
         // 1. Connect and get certificate text
-        let cert_cmd = cert_text_command(host, port);
-        if let Some(cert_out) = runner(cert_cmd).await {
+        let cert_out = match cert_text_command(host, port, drops) {
+            Some(stages) => runner(TlsCall { stages, stdin: Some(b"\n".to_vec()), merge: false }).await,
+            None => None,
+        };
+        if let Some(cert_out) = cert_out {
             if !cert_out.trim().is_empty() {
                 let cert = parse_cert_text(&cert_out);
                 evidence_lines.push(format!("[{host}:{port}] subject={}", cert.subject));
@@ -449,8 +559,13 @@ where
             ("tls1_1", "TLS 1.1"),
         ];
         for (flag, label) in &weak_protos {
-            let cmd = check_protocol_command(host, port, flag);
-            if let Some(out) = runner(cmd).await {
+            let call = check_protocol_command(host, port, flag, drops)
+                .map(|(p, a)| TlsCall { stages: vec![(p, a)], stdin: Some(b"\n".to_vec()), merge: true });
+            let out = match call {
+                Some(c) => runner(c).await,
+                None => None,
+            };
+            if let Some(out) = out {
                 let lower = out.to_lowercase();
                 // Connection succeeded if no "error" / "wrong version" / "alert"
                 if !lower.contains("error")
@@ -470,8 +585,13 @@ where
 
         // Check TLS 1.2 and 1.3 support (not weak, just record)
         for (flag, label) in &[("tls1_2", "TLS 1.2"), ("tls1_3", "TLS 1.3")] {
-            let cmd = check_protocol_command(host, port, flag);
-            if let Some(out) = runner(cmd).await {
+            let call = check_protocol_command(host, port, flag, drops)
+                .map(|(p, a)| TlsCall { stages: vec![(p, a)], stdin: Some(b"\n".to_vec()), merge: true });
+            let out = match call {
+                Some(c) => runner(c).await,
+                None => None,
+            };
+            if let Some(out) = out {
                 let lower = out.to_lowercase();
                 if !lower.contains("error")
                     && !lower.contains("wrong version")
@@ -483,8 +603,11 @@ where
         }
 
         // 3. Check HSTS
-        let hsts_cmd = hsts_check_command(host, port);
-        if let Some(hsts_out) = runner(hsts_cmd).await {
+        let hsts_out = match hsts_check_command(host, port, drops) {
+            Some(stages) => runner(TlsCall { stages, stdin: None, merge: false }).await,
+            None => None,
+        };
+        if let Some(hsts_out) = hsts_out {
             if let Some(hsts) = parse_hsts(&hsts_out) {
                 port_tls.hsts = Some(hsts);
             } else if hsts_out.trim().is_empty() {
@@ -702,25 +825,66 @@ Cipher    : TLS_AES_256_GCM_SHA384
         assert_eq!(info.cipher, "TLS_AES_256_GCM_SHA384");
     }
 
+    fn drops() -> DropLog {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        DropLog::new(tx)
+    }
+
+    fn flatten(call: &TlsCall) -> String {
+        call.stages
+            .iter()
+            .map(|(p, a)| format!("{p} {}", a.join(" ")))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
     #[test]
     fn openssl_connect_command_builds_correctly() {
-        let cmd = openssl_connect_command("example.com", 443, None);
-        assert!(cmd.contains("-connect example.com:443"));
-        assert!(cmd.contains("-servername example.com"));
+        let d = drops();
+        let (p, a) = openssl_connect_command("example.com", 443, None, &d).unwrap();
+        assert_eq!(p, "openssl");
+        assert_eq!(a[0], "s_client");
+        assert_eq!(a[1], "-connect");
+        assert_eq!(a[2], "example.com:443");
+        assert_eq!(a[3], "-servername");
+        assert_eq!(a[4], "example.com");
     }
 
     #[test]
     fn openssl_connect_command_with_sni() {
-        let cmd = openssl_connect_command("1.2.3.4", 443, Some("example.com"));
-        assert!(cmd.contains("-connect 1.2.3.4:443"));
-        assert!(cmd.contains("-servername example.com"));
+        let d = drops();
+        let (p, a) = openssl_connect_command("1.2.3.4", 443, Some("example.com"), &d).unwrap();
+        assert_eq!(p, "openssl");
+        assert_eq!(a[2], "1.2.3.4:443");
+        assert_eq!(a[4], "example.com");
     }
 
     #[test]
     fn cert_text_command_pipes_correctly() {
-        let cmd = cert_text_command("example.com", 8443);
-        assert!(cmd.contains("-connect example.com:8443"));
-        assert!(cmd.contains("x509 -text -noout"));
+        let d = drops();
+        let stages = cert_text_command("example.com", 8443, &d).unwrap();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].0, "openssl");
+        assert_eq!(stages[0].1[2], "example.com:8443");
+        assert_eq!(stages[1].0, "openssl");
+        assert_eq!(&stages[1].1[..3], &["x509", "-text", "-noout"]);
+    }
+
+    #[test]
+    fn tls_builders_bracket_raw_ipv6_once_and_drop_port_conflicts() {
+        let d = drops();
+        let (_, a) = openssl_connect_command("::1", 443, None, &d).unwrap();
+        assert_eq!(a[2], "[::1]:443");
+        assert_eq!(a[4], "::1");
+        let (_, b) = openssl_connect_command("[fd00::1]:8443", 8443, None, &d).unwrap();
+        assert_eq!(b[2], "[fd00::1]:8443");
+        assert_eq!(b[4], "fd00::1");
+        let hsts = hsts_check_command("::1", 443, &d).unwrap();
+        assert_eq!(hsts[0].1[1], "https://[::1]:443/");
+        let hsts2 = hsts_check_command("[fd00::1]", 8443, &d).unwrap();
+        assert_eq!(hsts2[0].1[1], "https://[fd00::1]:8443/");
+        assert!(openssl_connect_command("a.example:8443", 9443, None, &d).is_none());
+        assert_eq!(d.count(), 1);
     }
 
     #[test]
@@ -756,7 +920,9 @@ Cipher    : TLS_AES_256_GCM_SHA384
 
     #[tokio::test]
     async fn probe_tls_expired_cert_produces_loot() {
-        let result = probe_tls("test.local", &[443], 10, |cmd| async move {
+        let d = drops();
+        let result = probe_tls("test.local", &[443], 10, &d, |call: TlsCall| async move {
+            let cmd = flatten(&call);
             if cmd.contains("x509 -text") {
                 Some(SELF_SIGNED_CERT.to_string()) // expired: 2021
             } else if cmd.contains("curl") {
@@ -771,10 +937,12 @@ Cipher    : TLS_AES_256_GCM_SHA384
 
     #[tokio::test]
     async fn probe_tls_weak_protocol_produces_loot() {
-        let result = probe_tls("test.local", &[443], 10, |cmd| async move {
+        let d = drops();
+        let result = probe_tls("test.local", &[443], 10, &d, |call: TlsCall| async move {
+            let cmd = flatten(&call);
             if cmd.contains("x509 -text") {
                 Some(CERT_TEXT.to_string())
-            } else if cmd.contains("-tls1 ") || cmd.contains("-ssl3") {
+            } else if cmd.contains("-tls1 ") || cmd.contains("-ssl3") || cmd.ends_with("-tls1") {
                 Some("Protocol  : TLSv1\nCipher    : AES128-SHA\nconnected\n".to_string())
             } else if cmd.contains("-tls1_1") {
                 Some("error\n".to_string())
@@ -790,7 +958,9 @@ Cipher    : TLS_AES_256_GCM_SHA384
 
     #[tokio::test]
     async fn probe_tls_no_hsts_produces_loot() {
-        let result = probe_tls("test.local", &[443], 10, |cmd| async move {
+        let d = drops();
+        let result = probe_tls("test.local", &[443], 10, &d, |call: TlsCall| async move {
+            let cmd = flatten(&call);
             if cmd.contains("x509 -text") {
                 Some(CERT_TEXT.to_string())
             } else if cmd.contains("curl") {

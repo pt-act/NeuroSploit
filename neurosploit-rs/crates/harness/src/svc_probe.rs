@@ -11,7 +11,14 @@
 //! 3 candidate CVEs" — instead of the model having to recall a CVE number
 //! from memory and hope it is current.
 
+use crate::drop_log::{DropLog, DropReason};
+use crate::host_url_value_policy::{
+    host_and_port, host_arg, reject, safe_arg_value, safe_host, safe_url, url_authority,
+};
 use crate::types::RunConfig;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortFact {
@@ -21,8 +28,45 @@ pub struct PortFact {
     pub version: String,
 }
 
-fn sq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SvcStep {
+    Exec {
+        program: String,
+        args: Vec<String>,
+        max_lines: Option<usize>,
+    },
+    Pipe {
+        stages: Vec<(String, Vec<String>)>,
+        stdin: Option<Vec<u8>>,
+        max_lines: Option<usize>,
+    },
+}
+
+impl SvcStep {
+    fn exec(program: &str, args: Vec<String>, max_lines: Option<usize>) -> Self {
+        SvcStep::Exec { program: program.to_string(), args, max_lines }
+    }
+
+    fn program(&self) -> &str {
+        match self {
+            SvcStep::Exec { program, .. } => program,
+            SvcStep::Pipe { stages, .. } => stages.first().map(|(p, _)| p.as_str()).unwrap_or(""),
+        }
+    }
+
+    fn clip(&self, out: String) -> String {
+        let max = match self {
+            SvcStep::Exec { max_lines, .. } | SvcStep::Pipe { max_lines, .. } => *max_lines,
+        };
+        match max {
+            Some(n) => out.lines().take(n).collect::<Vec<_>>().join("\n"),
+            None => out,
+        }
+    }
+}
+
+fn sv(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
 }
 
 /// Parse nmap's `-oG -`-free default output: lines shaped
@@ -50,34 +94,145 @@ pub fn parse_nmap(out: &str) -> Vec<PortFact> {
     facts
 }
 
+fn nmap_argv(host: &str, drops: &DropLog) -> Option<(String, Vec<String>)> {
+    if !safe_host(host) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let h = host_arg(host);
+    if !safe_arg_value(&h) {
+        reject(drops, DropReason::UnsafeValue);
+        return None;
+    }
+    Some((
+        "nmap".to_string(),
+        sv(&["-sV", "-Pn", "-T4", "--top-ports", "1000", &h]),
+    ))
+}
+
+fn host_ctx(host: &str, port: u16, drops: &DropLog) -> Option<(String, String)> {
+    if !safe_host(host) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    match host_and_port(host, Some(port)) {
+        Ok((h, p)) => {
+            let h = host_arg(&h);
+            if !safe_arg_value(&h) {
+                reject(drops, DropReason::UnsafeValue);
+                return None;
+            }
+            Some((h, p.unwrap_or(port).to_string()))
+        }
+        Err(_) => {
+            reject(drops, DropReason::UnsafeValue);
+            None
+        }
+    }
+}
+
+fn url_ctx(
+    host: &str,
+    port: u16,
+    scheme: &str,
+    userinfo: Option<&str>,
+    path: &str,
+    drops: &DropLog,
+) -> Option<String> {
+    if !safe_host(host) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let auth = match url_authority(host, Some(port)) {
+        Ok(a) => a,
+        Err(_) => {
+            reject(drops, DropReason::UnsafeValue);
+            return None;
+        }
+    };
+    let url = match userinfo {
+        Some(u) => format!("{scheme}://{u}@{auth}{path}"),
+        None => format!("{scheme}://{auth}{path}"),
+    };
+    if !safe_url(&url) {
+        reject(drops, DropReason::UnsafeUrl);
+        return None;
+    }
+    Some(url)
+}
+
 /// Run `nmap -sV` against `host` and return the parsed ports plus the raw
 /// output (kept so the agent can see anything the parser missed).
 pub async fn nmap_version_scan(
     cfg: &RunConfig,
     host: &str,
     timeout_secs: u64,
-    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: &Arc<AtomicBool>,
+    drops: &DropLog,
 ) -> (Vec<PortFact>, String) {
-    let cfg = cfg.clone();
-    nmap_version_scan_with(host, timeout_secs, cancel, move |tool, cmd, secs| {
-        let cfg = cfg.clone();
-        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
-    }).await
+    let (cfg_run, cancel_run, drops_run) = (cfg.clone(), cancel.clone(), drops.clone());
+    nmap_version_scan_with(host, timeout_secs, cancel, drops, move |step, secs| {
+        let (cfg, cancel, drops) = (cfg_run.clone(), cancel_run.clone(), drops_run.clone());
+        async move { run_step(&step, secs, &cfg, &cancel, &drops).await }
+    })
+    .await
+}
+
+async fn run_step(
+    step: &SvcStep,
+    secs: u64,
+    cfg: &RunConfig,
+    cancel: &Arc<AtomicBool>,
+    drops: &DropLog,
+) -> Option<String> {
+    let budget = Duration::from_secs(secs);
+    match step {
+        SvcStep::Exec { program, args, .. } => {
+            crate::recon_funnel::recon_exec(
+                cfg,
+                program,
+                args,
+                crate::sandbox::StderrMode::Merge,
+                budget,
+                cancel,
+                drops,
+            )
+            .await
+        }
+        SvcStep::Pipe { stages, stdin, .. } => {
+            let stages: Vec<(&str, Vec<String>)> =
+                stages.iter().map(|(p, a)| (p.as_str(), a.clone())).collect();
+            crate::recon_funnel::recon_pipe(
+                cfg,
+                &stages,
+                stdin.as_deref(),
+                crate::sandbox::StderrMode::Merge,
+                budget,
+                cancel,
+                drops,
+            )
+            .await
+        }
+    }
 }
 
 async fn nmap_version_scan_with<F, Fut>(
     host: &str,
     timeout_secs: u64,
-    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: &Arc<AtomicBool>,
+    drops: &DropLog,
     runner: F,
 ) -> (Vec<PortFact>, String)
 where
-    F: Fn(String, String, u64) -> Fut + Clone,
+    F: Fn(SvcStep, u64) -> Fut + Clone,
     Fut: std::future::Future<Output = Option<String>>,
 {
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return (Vec::new(), String::new()); }
-    let cmd = format!("nmap -sV -Pn -T4 --top-ports 1000 {} 2>&1", sq(host));
-    match runner("nmap".to_string(), cmd, timeout_secs).await {
+    if cancel.load(Ordering::Relaxed) { return (Vec::new(), String::new()); }
+    let Some((program, args)) = nmap_argv(host, drops) else {
+        return (Vec::new(), String::new());
+    };
+    let step = SvcStep::exec(&program, args, None);
+    match runner(step, timeout_secs).await {
         Some(out) => {
             let facts = parse_nmap(&out);
             (facts, out)
@@ -89,30 +244,154 @@ where
 /// A fixed, read-only enrichment probe for one service. Anonymous-bind /
 /// banner / unauthenticated-info-only — never a credential guess, never
 /// destructive. `None` when the service has no enrichment worth running.
-fn enrich_command(host: &str, port: u16, service: &str) -> Option<String> {
+pub(crate) fn enrich_commands(
+    host: &str,
+    port: u16,
+    service: &str,
+    drops: &DropLog,
+) -> Option<Vec<SvcStep>> {
     let s = service.to_ascii_lowercase();
-    let h = sq(host);
     Some(match s.as_str() {
-        _ if s.contains("snmp") => format!("onesixtyone {h} public 2>&1; snmpwalk -v2c -c public -t 3 {h} 2>&1 | head -40"),
-        _ if s.contains("ldap") => format!("ldapsearch -x -H ldap://{host}:{port} -s base 2>&1 | head -40"),
-        _ if s.contains("microsoft-ds") || s.contains("netbios-ssn") || port == 445 || port == 139 => {
-            format!("smbclient -L //{host}/ -N 2>&1 | head -30; netexec smb {h} -u '' -p '' 2>&1 | head -10")
+        _ if s.contains("snmp") => {
+            let (h, _) = host_ctx(host, port, drops)?;
+            vec![
+                SvcStep::exec("onesixtyone", sv(&[&h, "public"]), None),
+                SvcStep::exec("snmpwalk", sv(&["-v2c", "-c", "public", "-t", "3", &h]), Some(40)),
+            ]
         }
-        _ if s.contains("mysql") => format!("mysql -h {h} -u root --connect-timeout=3 -e 'select version();' 2>&1 | head -10"),
-        _ if s.contains("ms-sql") || port == 1433 => format!("impacket-mssqlclient -port {port} guest@{h} -no-pass 2>&1 | head -15"),
-        _ if s.contains("postgres") => format!("psql -h {host} -p {port} -U postgres -c 'select version();' -w 2>&1 | head -10"),
-        _ if s.contains("redis") => format!("redis-cli -h {host} -p {port} --timeout 3 ping 2>&1; redis-cli -h {host} -p {port} --timeout 3 info server 2>&1 | head -20"),
-        _ if s.contains("mongo") => format!("mongosh --host {host} --port {port} --eval 'db.version()' --quiet 2>&1 | head -10"),
-        _ if s.contains("nfs") || port == 2049 => format!("showmount -e {host} 2>&1 | head -20"),
-        _ if s.contains("rpcbind") || port == 111 => format!("rpcinfo -p {host} 2>&1 | head -20"),
-        _ if s.contains("vnc") => format!("echo -e '\\x03' | nc -w3 {host} {port} 2>&1 | xxd | head -3"),
-        _ if s.contains("ftp") => format!("curl -s -m 5 'ftp://anonymous:anon@{host}:{port}/' 2>&1 | head -20"),
-        _ if s.contains("telnet") => format!("( echo; sleep 2 ) | nc -w3 {host} {port} 2>&1 | head -5"),
-        _ if s.contains("elastic") || port == 9200 => format!("curl -s -m 5 'http://{host}:{port}/_cluster/health?pretty' 2>&1 | head -20"),
-        _ if s.contains("memcache") || port == 11211 => format!("( printf 'stats\\r\\nquit\\r\\n' | nc -w3 {host} {port} ) 2>&1 | head -20"),
-        _ if s.contains("docker") || port == 2375 => format!("curl -s -m 5 'http://{host}:{port}/version' 2>&1 | head -10"),
-        _ if s.contains("winrm") || port == 5985 || port == 5986 => format!("netexec winrm {h} -u '' -p '' 2>&1 | head -10"),
-        _ if s.contains("kerberos") || port == 88 => format!("nmap -p {port} --script krb5-enum-users --script-args krb5-enum-users.realm='WORKGROUP' {h} 2>&1 | head -20"),
+        _ if s.contains("ldap") => {
+            let url = url_ctx(host, port, "ldap", None, "", drops)?;
+            vec![SvcStep::exec("ldapsearch", sv(&["-x", "-H", &url, "-s", "base"]), Some(40))]
+        }
+        _ if s.contains("microsoft-ds") || s.contains("netbios-ssn") || port == 445 || port == 139 => {
+            let (h, _) = host_ctx(host, port, drops)?;
+            vec![
+                SvcStep::exec("smbclient", sv(&["-L", &format!("//{h}/"), "-N"]), Some(30)),
+                SvcStep::exec(
+                    "netexec",
+                    sv(&["smb", &h, "-u", "", "-p", ""]),
+                    Some(10),
+                ),
+            ]
+        }
+        _ if s.contains("mysql") => {
+            let (h, _) = host_ctx(host, port, drops)?;
+            vec![SvcStep::exec(
+                "mysql",
+                sv(&["-h", &h, "-u", "root", "--connect-timeout=3", "-e", "select version();"]),
+                Some(10),
+            )]
+        }
+        _ if s.contains("ms-sql") || port == 1433 => {
+            let (h, p) = host_ctx(host, port, drops)?;
+            vec![SvcStep::exec(
+                "impacket-mssqlclient",
+                sv(&["-port", &p, &format!("guest@{h}"), "-no-pass"]),
+                Some(15),
+            )]
+        }
+        _ if s.contains("postgres") => {
+            let (h, p) = host_ctx(host, port, drops)?;
+            vec![SvcStep::exec(
+                "psql",
+                sv(&["-h", &h, "-p", &p, "-U", "postgres", "-c", "select version();", "-w"]),
+                Some(10),
+            )]
+        }
+        _ if s.contains("redis") => {
+            let (h, p) = host_ctx(host, port, drops)?;
+            vec![
+                SvcStep::exec(
+                    "redis-cli",
+                    sv(&["-h", &h, "-p", &p, "--timeout", "3", "ping"]),
+                    None,
+                ),
+                SvcStep::exec(
+                    "redis-cli",
+                    sv(&["-h", &h, "-p", &p, "--timeout", "3", "info", "server"]),
+                    Some(20),
+                ),
+            ]
+        }
+        _ if s.contains("mongo") => {
+            let (h, p) = host_ctx(host, port, drops)?;
+            vec![SvcStep::exec(
+                "mongosh",
+                sv(&["--host", &h, "--port", &p, "--eval", "db.version()", "--quiet"]),
+                Some(10),
+            )]
+        }
+        _ if s.contains("nfs") || port == 2049 => {
+            let (h, _) = host_ctx(host, port, drops)?;
+            vec![SvcStep::exec("showmount", sv(&["-e", &h]), Some(20))]
+        }
+        _ if s.contains("rpcbind") || port == 111 => {
+            let (h, _) = host_ctx(host, port, drops)?;
+            vec![SvcStep::exec("rpcinfo", sv(&["-p", &h]), Some(20))]
+        }
+        _ if s.contains("vnc") => {
+            let (h, p) = host_ctx(host, port, drops)?;
+            vec![SvcStep::Pipe {
+                stages: vec![
+                    ("nc".to_string(), sv(&["-w3", &h, &p])),
+                    ("xxd".to_string(), Vec::new()),
+                ],
+                stdin: Some(b"\x03\n".to_vec()),
+                max_lines: Some(3),
+            }]
+        }
+        _ if s.contains("ftp") => {
+            let url = url_ctx(host, port, "ftp", Some("anonymous:anon"), "/", drops)?;
+            vec![SvcStep::exec("curl", sv(&["-s", "-m", "5", &url]), Some(20))]
+        }
+        _ if s.contains("telnet") => {
+            let (h, p) = host_ctx(host, port, drops)?;
+            vec![SvcStep::Pipe {
+                stages: vec![("nc".to_string(), sv(&["-w3", &h, &p]))],
+                stdin: Some(b"\n".to_vec()),
+                max_lines: Some(5),
+            }]
+        }
+        _ if s.contains("elastic") || port == 9200 => {
+            let url = url_ctx(host, port, "http", None, "/_cluster/health?pretty", drops)?;
+            vec![SvcStep::exec("curl", sv(&["-s", "-m", "5", &url]), Some(20))]
+        }
+        _ if s.contains("memcache") || port == 11211 => {
+            let (h, p) = host_ctx(host, port, drops)?;
+            vec![SvcStep::Pipe {
+                stages: vec![("nc".to_string(), sv(&["-w3", &h, &p]))],
+                stdin: Some(b"stats\r\nquit\r\n".to_vec()),
+                max_lines: Some(20),
+            }]
+        }
+        _ if s.contains("docker") || port == 2375 => {
+            let url = url_ctx(host, port, "http", None, "/version", drops)?;
+            vec![SvcStep::exec("curl", sv(&["-s", "-m", "5", &url]), Some(10))]
+        }
+        _ if s.contains("winrm") || port == 5985 || port == 5986 => {
+            let (h, _) = host_ctx(host, port, drops)?;
+            vec![SvcStep::exec(
+                "netexec",
+                sv(&["winrm", &h, "-u", "", "-p", ""]),
+                Some(10),
+            )]
+        }
+        _ if s.contains("kerberos") || port == 88 => {
+            let (h, p) = host_ctx(host, port, drops)?;
+            vec![SvcStep::exec(
+                "nmap",
+                sv(&[
+                    "-p",
+                    &p,
+                    "--script",
+                    "krb5-enum-users",
+                    "--script-args",
+                    "krb5-enum-users.realm=WORKGROUP",
+                    &h,
+                ]),
+                Some(20),
+            )]
+        }
         _ => return None,
     })
 }
@@ -121,20 +400,25 @@ fn enrich_command(host: &str, port: u16, service: &str) -> Option<String> {
 async fn searchsploit_with<F, Fut>(
     service: &str,
     version: &str,
-    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: &Arc<AtomicBool>,
+    drops: &DropLog,
     runner: F,
 ) -> Option<String>
 where
-    F: Fn(String, String, u64) -> Fut,
+    F: Fn(SvcStep, u64) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    if cancel.load(Ordering::Relaxed) { return None; }
     let query = format!("{service} {version}").trim().to_string();
     if query.is_empty() || query.eq_ignore_ascii_case("unknown") {
         return None;
     }
-    let cmd = format!("searchsploit {} 2>&1 | head -20", sq(&query));
-    runner("searchsploit".to_string(), cmd, 30).await
+    if !safe_arg_value(&query) {
+        reject(drops, DropReason::UnsafeValue);
+        return None;
+    }
+    let step = SvcStep::exec("searchsploit", vec![query], Some(20));
+    runner(step, 30).await
         .filter(|o| !o.to_ascii_lowercase().contains("exploits: no results"))
 }
 
@@ -146,45 +430,51 @@ pub async fn scan_enrich_and_lookup(
     cfg: &RunConfig,
     host: &str,
     tx: &tokio::sync::mpsc::Sender<String>,
-    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: &Arc<AtomicBool>,
+    drops: &DropLog,
 ) -> String {
-    let cfg = cfg.clone();
-    scan_enrich_and_lookup_with(host, tx, cancel, move |tool, cmd, secs| {
-        let cfg = cfg.clone();
-        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
-    }).await
+    let (cfg_run, cancel_run, drops_run) = (cfg.clone(), cancel.clone(), drops.clone());
+    scan_enrich_and_lookup_with(host, tx, cancel, drops, move |step, secs| {
+        let (cfg, cancel, drops) = (cfg_run.clone(), cancel_run.clone(), drops_run.clone());
+        async move { run_step(&step, secs, &cfg, &cancel, &drops).await }
+    })
+    .await
 }
 
 async fn scan_enrich_and_lookup_with<F, Fut>(
     host: &str,
     tx: &tokio::sync::mpsc::Sender<String>,
-    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: &Arc<AtomicBool>,
+    drops: &DropLog,
     runner: F,
 ) -> String
 where
-    F: Fn(String, String, u64) -> Fut + Clone,
+    F: Fn(SvcStep, u64) -> Fut + Clone,
     Fut: std::future::Future<Output = Option<String>>,
 {
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
+    if cancel.load(Ordering::Relaxed) { return String::new(); }
     let _ = tx.send(format!("🔎 service scan: nmap -sV against {host}")).await;
-    let (facts, raw) = nmap_version_scan_with(host, 180, cancel, runner.clone()).await;
+    let (facts, raw) = nmap_version_scan_with(host, 180, cancel, drops, runner.clone()).await;
     if facts.is_empty() {
         return if raw.is_empty() { String::new() } else { format!("\n\nSERVICE SCAN (nmap -sV {host}):\n{}\n", raw.chars().take(3000).collect::<String>()) };
     }
     let _ = tx.send(format!("🔎 service scan: {} open port(s) with a version banner — enriching + CVE lookup", facts.len())).await;
     let mut block = format!("\n\nSERVICE SCAN + CVE LOOKUP for {host} (deterministic — found a port, validated the version, checked for known exploits; CONFIRM before reporting):\n");
     for f in &facts {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+        if cancel.load(Ordering::Relaxed) { break; }
         block.push_str(&format!("\n--- {}/{} {} {}\n", f.port, f.proto, f.service, f.version));
-        if let Some(cmd) = enrich_command(host, f.port, &f.service) {
-            if let Some(out) = runner("sh".to_string(), cmd, 20).await {
-                let clipped: String = out.chars().take(1500).collect();
-                if !clipped.trim().is_empty() {
-                    block.push_str(&format!("enrichment:\n{}\n", clipped.trim_end()));
+        if let Some(steps) = enrich_commands(host, f.port, &f.service, drops) {
+            for step in steps {
+                if cancel.load(Ordering::Relaxed) { break; }
+                if let Some(out) = runner(step.clone(), 20).await {
+                    let clipped: String = step.clip(out).chars().take(1500).collect();
+                    if !clipped.trim().is_empty() {
+                        block.push_str(&format!("enrichment:\n{}\n", clipped.trim_end()));
+                    }
                 }
             }
         }
-        if let Some(hits) = searchsploit_with(&f.service, &f.version, cancel, runner.clone()).await {
+        if let Some(hits) = searchsploit_with(&f.service, &f.version, cancel, drops, runner.clone()).await {
             block.push_str(&format!("searchsploit candidates (VERIFY each applies — a version-string match is not proof):\n{}\n", hits.chars().take(1500).collect::<String>()));
         }
     }
@@ -194,6 +484,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drops() -> DropLog {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        DropLog::new(tx)
+    }
 
     #[test]
     fn parses_standard_nmap_service_lines() {
@@ -225,42 +520,46 @@ PORT     STATE SERVICE     VERSION\n\
 
     #[test]
     fn snmp_and_smb_each_get_a_read_only_enrichment_command() {
-        let snmp = enrich_command("10.0.0.5", 161, "snmp").unwrap();
-        assert!(snmp.contains("onesixtyone") && snmp.contains("public"));
-        let smb = enrich_command("10.0.0.5", 445, "netbios-ssn").unwrap();
-        assert!(smb.contains("smbclient"));
+        let d = drops();
+        let snmp = enrich_commands("10.0.0.5", 161, "snmp", &d).unwrap();
+        let joined = format!("{:?}", snmp);
+        assert!(joined.contains("onesixtyone") && joined.contains("public"));
+        let smb = enrich_commands("10.0.0.5", 445, "netbios-ssn", &d).unwrap();
+        assert_eq!(smb[0].program(), "smbclient");
+        assert_eq!(d.count(), 0);
     }
 
     #[test]
     fn an_unmapped_service_has_no_enrichment() {
-        assert!(enrich_command("h", 54321, "totally-custom-proto").is_none());
+        assert!(enrich_commands("h", 54321, "totally-custom-proto", &drops()).is_none());
     }
 
     #[tokio::test]
     async fn cancelling_svc_probe_stops_further_tool_spawns() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
-        let pre = std::sync::Arc::new(AtomicBool::new(true));
-        let pre_spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let d = drops();
+        let pre = Arc::new(AtomicBool::new(true));
+        let pre_spawns = Arc::new(AtomicUsize::new(0));
         let s = pre_spawns.clone();
-        let out = scan_enrich_and_lookup_with("10.0.0.5", &tx, &pre, move |_t, _c, _s| {
+        let out = scan_enrich_and_lookup_with("10.0.0.5", &tx, &pre, &d, move |_step, _secs| {
             let s = s.clone();
             async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
         }).await;
         assert!(out.is_empty());
         assert_eq!(pre_spawns.load(Ordering::SeqCst), 0, "pre-set cancel spawns nothing");
 
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
-        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let spawns = Arc::new(AtomicUsize::new(0));
         let s = spawns.clone();
         let c = cancel.clone();
         let started = std::time::Instant::now();
-        let out = scan_enrich_and_lookup_with("10.0.0.5", &tx, &cancel, move |tool, _cmd, _secs| {
+        let out = scan_enrich_and_lookup_with("10.0.0.5", &tx, &cancel, &d, move |step, _secs| {
             let s = s.clone();
             let c = c.clone();
             async move {
                 s.fetch_add(1, Ordering::SeqCst);
-                if tool == "nmap" {
+                if step.program() == "nmap" {
                     c.store(true, Ordering::SeqCst);
                     return Some("22/tcp open ssh OpenSSH 8.2\n".to_string());
                 }
