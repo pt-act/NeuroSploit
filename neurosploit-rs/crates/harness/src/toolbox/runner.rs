@@ -228,6 +228,7 @@ async fn run_shell(command: &str, timeout_secs: u64, sandbox: Option<&Sandbox>) 
         let out = sb.exec(command).await?;
         return Ok((out.code, out.stdout, out.stderr, out.timed_out));
     }
+    // SEC-004 allowlist: toolbox runner out of scope for SEC-004a funnel
     let fut = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(command)

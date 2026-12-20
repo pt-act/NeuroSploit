@@ -19,13 +19,13 @@
 //! are reported as cited candidates only, the same way `privesc.rs` reports
 //! GTFOBins SUID binaries without executing them.
 
+use crate::drop_log::{DropLog, DropReason};
+use crate::host_url_value_policy::{
+    host_and_port, reject, safe_arg_value, safe_host, safe_url, url_host,
+};
 use crate::svc_probe::PortFact;
 
 const EXPLOITDB_ROOT: &str = "/usr/share/exploitdb";
-
-fn sq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExploitType {
@@ -52,6 +52,16 @@ pub struct NdayFacts {
     pub loot: Vec<String>,
     pub evidence: String,
     pub hypotheses: Vec<String>,
+}
+
+/// One argv-only verification call plus the Rust glue that frames its output.
+#[derive(Debug, Clone)]
+pub(crate) struct NdayStep {
+    pub before: Vec<String>,
+    pub program: &'static str,
+    pub args: Vec<String>,
+    pub capture_code_label: Option<&'static str>,
+    pub after: Vec<String>,
 }
 
 /// Extract all CVE identifiers from free text.
@@ -115,22 +125,79 @@ pub fn find_nuclei_template(cve: &str) -> Option<String> {
     None
 }
 
-/// Build a nuclei command for a specific CVE template.
-pub fn nuclei_command(template: &str, host: &str, port: u16, timeout: u64) -> String {
-    let scheme = if port == 443 || port == 8443 { "https" } else { "http" };
-    let target = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
-        format!("{scheme}://{host}")
-    } else {
-        format!("{scheme}://{host}:{port}")
+fn base_url(host: &str, port: u16, drops: &DropLog) -> Option<String> {
+    if !safe_host(host) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let (h, actual) = match host_and_port(host, Some(port)) {
+        Ok(v) => v,
+        Err(_) => {
+            reject(drops, DropReason::UnsafeValue);
+            return None;
+        }
     };
-    format!("nuclei -t {} -u {} -silent -nc -timeout {} 2>&1", sq(template), sq(&target), timeout)
+    let p = actual.unwrap_or(port);
+    let scheme = if p == 443 || p == 8443 { "https" } else { "http" };
+    let default_port = (scheme == "http" && p == 80) || (scheme == "https" && p == 443);
+    let hp = url_host(&h);
+    let base = if default_port {
+        format!("{scheme}://{hp}")
+    } else {
+        format!("{scheme}://{hp}:{p}")
+    };
+    if !safe_url(&base) {
+        reject(drops, DropReason::UnsafeUrl);
+        return None;
+    }
+    Some(base)
 }
 
-/// Build a GitHub PoC search command for a CVE.
-pub fn github_poc_search_command(cve: &str) -> String {
-    format!(
-        "gh api 'search/repositories?q={cve}+poc+exploit&sort=stars&per_page=3' --jq '.items[:3] | .[] | \"\\(.full_name) ★\\(.stargazers_count) \\(.html_url)\"' 2>&1"
-    )
+/// Build a nuclei argv command for a specific CVE template.
+pub fn nuclei_command(
+    template: &str,
+    host: &str,
+    port: u16,
+    timeout: u64,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    if !safe_arg_value(template) || template.is_empty() {
+        reject(drops, DropReason::UnsafeValue);
+        return None;
+    }
+    let target = base_url(host, port, drops)?;
+    let timeout_s = timeout.to_string();
+    Some((
+        "nuclei",
+        vec![
+            "-t".into(),
+            template.into(),
+            "-u".into(),
+            target,
+            "-silent".into(),
+            "-nc".into(),
+            "-timeout".into(),
+            timeout_s,
+        ],
+    ))
+}
+
+/// Build a GitHub PoC search argv command for a CVE.
+pub fn github_poc_search_command(
+    cve: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    let valid = regex::Regex::new(r"^CVE-\d{4}-\d{4,7}$").unwrap().is_match(cve);
+    if !valid {
+        reject(drops, DropReason::UnsafeValue);
+        return None;
+    }
+    let query = format!("search/repositories?q={cve}+poc+exploit&sort=stars&per_page=3");
+    let jq = ".items[:3] | .[] | \"\\(.full_name) ★\\(.stargazers_count) \\(.html_url)\"";
+    Some((
+        "gh",
+        vec!["api".into(), query, "--jq".into(), jq.into()],
+    ))
 }
 
 /// Classify an exploit from its title and (optionally) its file content.
@@ -283,14 +350,43 @@ fn extract_endpoint_paths(content: &str) -> Vec<String> {
     paths
 }
 
-/// Build a non-destructive verification command for a safe exploit type.
+fn curl_step(
+    url: String,
+    before: Vec<String>,
+    capture: Option<&'static str>,
+    after: Vec<&'static str>,
+) -> NdayStep {
+    NdayStep {
+        before,
+        program: "curl",
+        args: vec![
+            "-sk".into(),
+            "-m".into(),
+            "5".into(),
+            "-o".into(),
+            if capture.is_some() { "/dev/null".into() } else { "-".into() },
+            "-w".into(),
+            if capture.is_some() {
+                "%{http_code}".into()
+            } else {
+                "\\nHTTP_CODE:%{http_code}".into()
+            },
+            url,
+        ],
+        capture_code_label: capture,
+        after: after.into_iter().map(String::from).collect(),
+    }
+}
+
+/// Build non-destructive verification argv steps for a safe exploit type.
 /// Returns `None` for any type that should not be auto-tested.
 pub fn build_verification_command(
     candidate: &ExploitCandidate,
     fact: &PortFact,
     host: &str,
     content: &str,
-) -> Option<String> {
+    drops: &DropLog,
+) -> Option<Vec<NdayStep>> {
     match candidate.exploit_type {
         ExploitType::DoS | ExploitType::LocalPrivesc | ExploitType::RemoteCodeExec | ExploitType::Unknown => {
             return None;
@@ -298,76 +394,85 @@ pub fn build_verification_command(
         _ => {}
     }
 
-    let scheme = if fact.port == 443 || fact.port == 8443 { "https" } else { "http" };
-    let port_suffix = if (scheme == "http" && fact.port == 80) || (scheme == "https" && fact.port == 443) {
-        String::new()
-    } else {
-        format!(":{}", fact.port)
-    };
-    let base = format!("{scheme}://{host}{port_suffix}");
+    let base = base_url(host, fact.port, drops)?;
 
     match candidate.exploit_type {
         ExploitType::PathTraversal => {
             let traversals = extract_traversal_paths(content);
+            let mut steps = Vec::new();
             if traversals.is_empty() {
-                // Generic fallback: try the most common traversal payloads against the service
-                let fallback = format!(
-                    "for p in \
-                     '/..%2f..%2f..%2f..%2f..%2fetc/passwd' \
-                     '/%2e%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd' \
-                     '/....//....//....//....//etc/passwd' \
-                     '/cgi-bin/../../../../etc/passwd' \
-                     '/icons/../../../../etc/passwd'; do \
-                       r=$(curl -sk -m 5 -o - -w '\\nHTTP_CODE:%{{http_code}}' {base}\"$p\" 2>&1); \
-                       echo \"PATH=$p\"; echo \"$r\"; echo '---'; \
-                     done",
-                );
-                return Some(fallback);
+                for p in [
+                    "/..%2f..%2f..%2f..%2f..%2fetc/passwd",
+                    "/%2e%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd",
+                    "/....//....//....//....//etc/passwd",
+                    "/cgi-bin/../../../../etc/passwd",
+                    "/icons/../../../../etc/passwd",
+                ] {
+                    let url = format!("{base}{p}");
+                    if !safe_url(&url) {
+                        reject(drops, DropReason::UnsafeUrl);
+                        continue;
+                    }
+                    steps.push(curl_step(url, vec![format!("PATH={p}")], None, vec!["---"]));
+                }
+            } else {
+                for tpath in traversals.iter().take(5) {
+                    let url = if tpath.starts_with('/') {
+                        format!("{base}{tpath}")
+                    } else {
+                        format!("{base}/{tpath}")
+                    };
+                    if !safe_url(&url) {
+                        reject(drops, DropReason::UnsafeUrl);
+                        continue;
+                    }
+                    steps.push(curl_step(url, vec![format!("PROBE: {tpath}")], None, vec!["---"]));
+                }
             }
-            let mut cmds = Vec::new();
-            for tpath in traversals.iter().take(5) {
-                let url = if tpath.starts_with('/') {
-                    format!("{base}{tpath}")
-                } else {
-                    format!("{base}/{tpath}")
-                };
-                cmds.push(format!(
-                    "echo 'PROBE: {tpath}'; curl -sk -m 5 -o - -w '\\nHTTP_CODE:%{{http_code}}' {} 2>&1; echo '---'",
-                    sq(&url),
-                ));
-            }
-            Some(cmds.join("; "))
+            (!steps.is_empty()).then_some(steps)
         }
         ExploitType::AuthBypass => {
             let endpoints = extract_endpoint_paths(content);
             if endpoints.is_empty() {
                 return None;
             }
-            let mut cmds = Vec::new();
+            let mut steps = Vec::new();
             for ep in endpoints.iter().take(5) {
-                // Try the endpoint both with and without authentication headers
-                cmds.push(format!(
-                    "echo 'ENDPOINT: {ep}'; \
-                     b=$(curl -sk -m 5 -o /dev/null -w '%{{http_code}}' {base}{ep} 2>&1); \
-                     echo \"BASELINE_CODE=$b\"; \
-                     a=$(curl -sk -m 5 -o - -w '\\nHTTP_CODE:%{{http_code}}' {base}{ep} -H 'X-Forwarded-For: 127.0.0.1' -H 'X-Original-URL: {ep}' 2>&1); \
-                     echo \"$a\"; echo '---'",
+                let url = format!("{base}{ep}");
+                if !safe_url(&url) {
+                    reject(drops, DropReason::UnsafeUrl);
+                    continue;
+                }
+                steps.push(curl_step(
+                    url.clone(),
+                    vec![format!("ENDPOINT: {ep}")],
+                    Some("BASELINE_CODE="),
+                    vec![],
                 ));
+                let mut bypass = curl_step(url, vec![], None, vec!["---"]);
+                bypass.args.push("-H".into());
+                bypass.args.push("X-Forwarded-For: 127.0.0.1".into());
+                bypass.args.push("-H".into());
+                bypass.args.push(format!("X-Original-URL: {ep}"));
+                steps.push(bypass);
             }
-            Some(cmds.join("; "))
+            (!steps.is_empty()).then_some(steps)
         }
         ExploitType::InfoDisclosure => {
             let endpoints = extract_endpoint_paths(content);
             if endpoints.is_empty() {
                 return None;
             }
-            let mut cmds = Vec::new();
+            let mut steps = Vec::new();
             for ep in endpoints.iter().take(5) {
-                cmds.push(format!(
-                    "echo 'ENDPOINT: {ep}'; curl -sk -m 5 -o - -w '\\nHTTP_CODE:%{{http_code}}' {base}{ep} 2>&1; echo '---'",
-                ));
+                let url = format!("{base}{ep}");
+                if !safe_url(&url) {
+                    reject(drops, DropReason::UnsafeUrl);
+                    continue;
+                }
+                steps.push(curl_step(url, vec![format!("ENDPOINT: {ep}")], None, vec!["---"]));
             }
-            Some(cmds.join("; "))
+            (!steps.is_empty()).then_some(steps)
         }
         _ => None,
     }
@@ -434,13 +539,18 @@ pub async fn probe_nday<F, Fut>(
     searchsploit_blocks: &str,
     host: &str,
     timeout_secs: u64,
+    drops: &DropLog,
     runner: F,
 ) -> NdayFacts
 where
-    F: Fn(String) -> Fut,
+    F: Fn((String, Vec<String>)) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
     let mut result = NdayFacts::default();
+    if !safe_host(host) {
+        reject(drops, DropReason::UnsafeHost);
+        return result;
+    }
     let mut candidates = parse_searchsploit(searchsploit_blocks);
 
     if candidates.is_empty() && facts.is_empty() {
@@ -453,8 +563,8 @@ where
     for cve in &all_cves {
         if let Some(tmpl) = find_nuclei_template(cve) {
             for fact in facts {
-                let cmd = nuclei_command(&tmpl, host, fact.port, timeout_secs);
-                if let Some(out) = runner(cmd).await {
+                let Some((p, a)) = nuclei_command(&tmpl, host, fact.port, timeout_secs, drops) else { continue };
+                if let Some(out) = runner((p.to_string(), a)).await {
                     let trimmed = out.trim();
                     if !trimmed.is_empty() && !trimmed.contains("No results") && !trimmed.contains("[ERR]") {
                         nuclei_verified.push(cve.clone());
@@ -527,7 +637,7 @@ where
             continue;
         };
 
-        let cmd = match build_verification_command(candidate, fact, host, &content) {
+        let steps = match build_verification_command(candidate, fact, host, &content, drops) {
             Some(c) => c,
             None => {
                 result.evidence.push_str(&format!(
@@ -543,7 +653,34 @@ where
             candidate.edb_id, candidate.title, host, fact.port
         ));
 
-        if let Some(output) = runner(cmd).await {
+        let mut combined = String::new();
+        let mut any_out = false;
+        for step in &steps {
+            let out = runner((step.program.to_string(), step.args.clone())).await;
+            for b in &step.before {
+                combined.push_str(b);
+                combined.push('\n');
+            }
+            if let Some(o) = out {
+                any_out = true;
+                if let Some(label) = step.capture_code_label {
+                    combined.push_str(label);
+                    combined.push_str(o.trim());
+                    combined.push('\n');
+                } else {
+                    combined.push_str(&o);
+                    if !o.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                }
+            }
+            for a in &step.after {
+                combined.push_str(a);
+                combined.push('\n');
+            }
+        }
+        if any_out {
+            let output = combined;
             let clipped: String = output.chars().take(3000).collect();
             result.evidence.push_str(&format!("output:\n{}\n", clipped.trim_end()));
 
@@ -571,8 +708,8 @@ where
         .collect();
     for cve in &all_cves {
         if verified_cves.contains(cve) { continue; }
-        let cmd = github_poc_search_command(cve);
-        if let Some(out) = runner(cmd).await {
+        let Some((p, a)) = github_poc_search_command(cve, drops) else { continue };
+        if let Some(out) = runner((p.to_string(), a)).await {
             let trimmed = out.trim();
             if !trimmed.is_empty() && !trimmed.contains("Could not") && !trimmed.contains("error") && !trimmed.contains("gh:") {
                 result.hypotheses.push(format!(
@@ -661,26 +798,32 @@ vsftpd 2.3.4 - Backdoor Command Execution          | exploits/unix/remote/49757.
         assert_eq!(c2.exploit_type, ExploitType::PathTraversal);
     }
 
+    fn drops() -> DropLog {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        DropLog::new(tx)
+    }
+
     #[test]
     fn dos_and_local_privesc_never_get_a_command() {
+        let d = drops();
         let dos = ExploitCandidate {
             edb_id: "1".into(), title: "DoS".into(), path: "x".into(),
             cve: None, exploit_type: ExploitType::DoS,
         };
         let fact = PortFact { port: 80, proto: "tcp".into(), service: "http".into(), version: "Apache 2.4.49".into() };
-        assert!(build_verification_command(&dos, &fact, "10.0.0.5", "").is_none());
+        assert!(build_verification_command(&dos, &fact, "10.0.0.5", "", &d).is_none());
 
         let privesc = ExploitCandidate {
             edb_id: "2".into(), title: "privesc".into(), path: "x".into(),
             cve: None, exploit_type: ExploitType::LocalPrivesc,
         };
-        assert!(build_verification_command(&privesc, &fact, "10.0.0.5", "").is_none());
+        assert!(build_verification_command(&privesc, &fact, "10.0.0.5", "", &d).is_none());
 
         let rce = ExploitCandidate {
             edb_id: "3".into(), title: "rce".into(), path: "x".into(),
             cve: None, exploit_type: ExploitType::RemoteCodeExec,
         };
-        assert!(build_verification_command(&rce, &fact, "10.0.0.5", "").is_none());
+        assert!(build_verification_command(&rce, &fact, "10.0.0.5", "", &d).is_none());
     }
 
     #[test]
@@ -709,28 +852,32 @@ vsftpd 2.3.4 - Backdoor Command Execution          | exploits/unix/remote/49757.
 
     #[test]
     fn path_traversal_builds_curl_command() {
+        let d = drops();
         let c = ExploitCandidate {
             edb_id: "50383".into(), title: "Apache - Path Traversal".into(),
             path: "x".into(), cve: None, exploit_type: ExploitType::PathTraversal,
         };
         let fact = PortFact { port: 8080, proto: "tcp".into(), service: "http".into(), version: "Apache 2.4.49".into() };
         let content = r#"url = target + "/cgi-bin/../../../../etc/passwd""#;
-        let cmd = build_verification_command(&c, &fact, "10.0.0.5", content).unwrap();
-        assert!(cmd.contains("10.0.0.5:8080"));
-        assert!(cmd.contains("curl"));
+        let steps = build_verification_command(&c, &fact, "10.0.0.5", content, &d).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].program, "curl");
+        assert!(steps[0].args.iter().any(|a| a == "http://10.0.0.5:8080/cgi-bin/../../../../etc/passwd"));
+        assert!(steps[0].before.iter().any(|b| b == "PROBE: /cgi-bin/../../../../etc/passwd"));
     }
 
     #[test]
     fn https_ports_use_https_scheme() {
+        let d = drops();
         let c = ExploitCandidate {
             edb_id: "1".into(), title: "X - Path Traversal".into(),
             path: "x".into(), cve: None, exploit_type: ExploitType::PathTraversal,
         };
         let fact = PortFact { port: 443, proto: "tcp".into(), service: "https".into(), version: "nginx".into() };
-        let cmd = build_verification_command(&c, &fact, "10.0.0.5", "url = '/../../../etc/passwd'").unwrap();
-        assert!(cmd.contains("https://10.0.0.5"));
-        // Port 443 should not appear in the URL
-        assert!(!cmd.contains(":443"));
+        let steps = build_verification_command(&c, &fact, "10.0.0.5", "url = '/../../../etc/passwd'", &d).unwrap();
+        let url = steps[0].args.last().unwrap();
+        assert_eq!(url, "https://10.0.0.5/../../../etc/passwd");
+        assert!(!url.contains(":443"));
     }
 
     #[test]
@@ -788,11 +935,12 @@ backup = target + "/backup/db.sql"
 
     #[tokio::test]
     async fn verified_traversal_produces_loot_line() {
+        let d = drops();
         let facts = vec![
             PortFact { port: 80, proto: "tcp".into(), service: "http".into(), version: "Apache httpd 2.4.49".into() },
         ];
         let searchsploit = "Apache 2.4.49 - Path Traversal | exploits/linux/remote/50383.sh\n";
-        let result = probe_nday(&facts, searchsploit, "10.0.0.5", 10, |_cmd| async {
+        let result = probe_nday(&facts, searchsploit, "10.0.0.5", 10, &d, |(_p, _a): (String, Vec<String>)| async {
             Some("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nnobody:x:65534:65534:\nHTTP_CODE:200".to_string())
         }).await;
         assert!(result.loot.iter().any(|l| l.contains("VERIFIED") && l.contains("nday-path-traversal")));
@@ -800,11 +948,12 @@ backup = target + "/backup/db.sql"
 
     #[tokio::test]
     async fn rce_exploit_is_flagged_but_not_tested() {
+        let d = drops();
         let facts = vec![
             PortFact { port: 80, proto: "tcp".into(), service: "http".into(), version: "Apache httpd 2.4.49".into() },
         ];
         let searchsploit = "Apache 2.4.49/50 - Remote Code Execution | exploits/linux/remote/50512.py\n";
-        let result = probe_nday(&facts, searchsploit, "10.0.0.5", 10, |_cmd| async {
+        let result = probe_nday(&facts, searchsploit, "10.0.0.5", 10, &d, |(_p, _a): (String, Vec<String>)| async {
             panic!("runner should never be called for RCE exploits");
         }).await;
         assert!(result.loot.iter().any(|l| l.contains("nday-candidate") && l.contains("NOT auto-tested")));
@@ -820,16 +969,33 @@ backup = target + "/backup/db.sql"
 
     #[test]
     fn nuclei_command_builds_correct_url() {
-        let cmd = nuclei_command("/path/cve-2021-41773.yaml", "10.0.0.5", 8080, 15);
-        assert!(cmd.contains("http://10.0.0.5:8080"));
-        assert!(cmd.contains("-silent"));
+        let d = drops();
+        let (p, a) = nuclei_command("/path/cve-2021-41773.yaml", "10.0.0.5", 8080, 15, &d).unwrap();
+        assert_eq!(p, "nuclei");
+        assert!(a.contains(&"http://10.0.0.5:8080".to_string()));
+        assert!(a.contains(&"-silent".to_string()));
     }
 
     #[test]
     fn nuclei_command_uses_https_for_443() {
-        let cmd = nuclei_command("/path/t.yaml", "10.0.0.5", 443, 10);
-        assert!(cmd.contains("https://10.0.0.5"));
-        assert!(!cmd.contains(":443"));
+        let d = drops();
+        let (p, a) = nuclei_command("/path/t.yaml", "10.0.0.5", 443, 10, &d).unwrap();
+        assert_eq!(p, "nuclei");
+        assert!(a.contains(&"https://10.0.0.5".to_string()));
+        assert!(!a.iter().any(|x| x.contains(":443")));
+    }
+
+    #[test]
+    fn nuclei_template_path_stays_one_element_and_host_conflicts_drop() {
+        let d = drops();
+        let hostile = "/tmp/ghidra dir;$(touch /tmp/x)/cve.yaml";
+        let (_, a) = nuclei_command(hostile, "::1", 443, 15, &d).unwrap();
+        assert!(a.contains(&hostile.to_string()));
+        assert!(a.contains(&"https://[::1]".to_string()));
+        let (_, b) = nuclei_command("/path/t.yaml", "a.example:8443", 8443, 15, &d).unwrap();
+        assert!(b.contains(&"https://a.example:8443".to_string()));
+        assert!(nuclei_command("/path/t.yaml", "a.example:8443", 9443, 15, &d).is_none());
+        assert_eq!(d.count(), 1);
     }
 
     /// Lay down a real template tree in a temp dir and point the lookup at it,
@@ -872,12 +1038,13 @@ backup = target + "/backup/db.sql"
     #[tokio::test]
     async fn nuclei_verified_becomes_loot() {
         let _tmpl = staged_template("CVE-2021-41773", "2021");
+        let d = drops();
         let facts = vec![PortFact { port: 80, proto: "tcp".into(), service: "http".into(), version: "Apache 2.4.49".into() }];
         let searchsploit = "Apache 2.4.49 CVE-2021-41773 - Path Traversal | exploits/linux/remote/50383.sh\n";
-        let result = probe_nday(&facts, searchsploit, "10.0.0.5", 10, |cmd| async move {
-            if cmd.contains("nuclei") {
+        let result = probe_nday(&facts, searchsploit, "10.0.0.5", 10, &d, |(p, a): (String, Vec<String>)| async move {
+            if p == "nuclei" {
                 Some("[CVE-2021-41773] [http] [critical] http://10.0.0.5:80".to_string())
-            } else if cmd.contains("gh api") {
+            } else if p == "gh" && a.first().map(|s| s.as_str()) == Some("api") {
                 None
             } else {
                 None
@@ -888,11 +1055,12 @@ backup = target + "/backup/db.sql"
 
     #[tokio::test]
     async fn failed_verification_produces_no_loot() {
+        let d = drops();
         let facts = vec![
             PortFact { port: 80, proto: "tcp".into(), service: "http".into(), version: "Apache httpd 2.4.49".into() },
         ];
         let searchsploit = "Apache 2.4.49 - Path Traversal | exploits/linux/remote/50383.sh\n";
-        let result = probe_nday(&facts, searchsploit, "10.0.0.5", 10, |_cmd| async {
+        let result = probe_nday(&facts, searchsploit, "10.0.0.5", 10, &d, |(_p, _a): (String, Vec<String>)| async {
             Some("404 Not Found\nHTTP_CODE:404".to_string())
         }).await;
         assert!(!result.loot.iter().any(|l| l.contains("VERIFIED")));

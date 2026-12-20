@@ -3,6 +3,8 @@
 //! Tests IMDS reachability, S3/Azure/GCP bucket ACLs, cloud metadata
 //! endpoints, and common cloud misconfigurations. Read-only, non-destructive.
 
+use crate::drop_log::{DropLog, DropReason};
+use crate::host_url_value_policy::{reject, safe_host_name, safe_url};
 use regex::Regex;
 use std::future::Future;
 
@@ -30,49 +32,114 @@ pub struct CloudFacts {
     pub evidence: String,
 }
 
-pub fn imds_v1_command(timeout: u64) -> String {
-    format!("curl -s -m {} http://169.254.169.254/latest/meta-data/", timeout)
+fn argv(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
 }
 
-pub fn imds_v2_token_command(timeout: u64) -> String {
-    format!(
-        "curl -s -m {} -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600' http://169.254.169.254/latest/api/token",
-        timeout
+pub fn imds_v1_command(timeout: u64) -> (&'static str, Vec<String>) {
+    let t = timeout.to_string();
+    (
+        "curl",
+        argv(&["-s", "-m", &t, "http://169.254.169.254/latest/meta-data/"]),
     )
 }
 
-pub fn azure_imds_command(timeout: u64) -> String {
-    format!(
-        "curl -s -m {} -H 'Metadata:true' 'http://169.254.169.254/metadata/instance?api-version=2021-02-01'",
-        timeout
+pub fn imds_v2_token_command(timeout: u64) -> (&'static str, Vec<String>) {
+    let t = timeout.to_string();
+    (
+        "curl",
+        argv(&[
+            "-s",
+            "-m",
+            &t,
+            "-X",
+            "PUT",
+            "-H",
+            "X-aws-ec2-metadata-token-ttl-seconds: 21600",
+            "http://169.254.169.254/latest/api/token",
+        ]),
     )
 }
 
-pub fn gcp_metadata_command(timeout: u64) -> String {
-    format!(
-        "curl -s -m {} -H 'Metadata-Flavor: Google' 'http://metadata.google.internal/computeMetadata/v1/'",
-        timeout
+pub fn azure_imds_command(timeout: u64) -> (&'static str, Vec<String>) {
+    let t = timeout.to_string();
+    (
+        "curl",
+        argv(&[
+            "-s",
+            "-m",
+            &t,
+            "-H",
+            "Metadata:true",
+            "http://169.254.169.254/metadata/instance?api-version=2021-02-01",
+        ]),
     )
 }
 
-pub fn s3_bucket_acl_command(bucket: &str) -> String {
-    format!("curl -sI https://{}.s3.amazonaws.com/", sq_bare(bucket))
-}
-
-pub fn azure_blob_anon_command(account: &str, container: &str) -> String {
-    format!(
-        "curl -sI 'https://{}.blob.core.windows.net/{}?restype=container&comp=list'",
-        sq_bare(account),
-        sq_bare(container)
+pub fn gcp_metadata_command(timeout: u64) -> (&'static str, Vec<String>) {
+    let t = timeout.to_string();
+    (
+        "curl",
+        argv(&[
+            "-s",
+            "-m",
+            &t,
+            "-H",
+            "Metadata-Flavor: Google",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ]),
     )
 }
 
-pub fn gcs_bucket_command(bucket: &str) -> String {
-    format!("curl -sI https://storage.googleapis.com/{}/", sq_bare(bucket))
+pub fn s3_bucket_acl_command(
+    bucket: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    if !safe_host_name(bucket) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let url = format!("https://{bucket}.s3.amazonaws.com/");
+    if !safe_url(&url) {
+        reject(drops, DropReason::UnsafeUrl);
+        return None;
+    }
+    Some(("curl", argv(&["-sI", &url])))
 }
 
-fn sq_bare(s: &str) -> String {
-    s.replace(['\'', '"', ';', '&', '|', '$', '`', '(', ')', '{', '}'], "")
+pub fn azure_blob_anon_command(
+    account: &str,
+    container: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    if !safe_host_name(account) || !safe_host_name(container) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let url = format!(
+        "https://{account}.blob.core.windows.net/{container}?restype=container&comp=list"
+    );
+    if !safe_url(&url) {
+        reject(drops, DropReason::UnsafeUrl);
+        return None;
+    }
+    Some(("curl", argv(&["-sI", &url])))
+}
+
+pub fn gcs_bucket_command(
+    bucket: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    if !safe_host_name(bucket) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let url = format!("https://storage.googleapis.com/{bucket}/");
+    if !safe_url(&url) {
+        reject(drops, DropReason::UnsafeUrl);
+        return None;
+    }
+    Some(("curl", argv(&["-sI", &url])))
 }
 
 pub fn parse_imds_response(output: &str) -> Option<CloudProvider> {
@@ -179,16 +246,18 @@ pub async fn probe_cloud<F, Fut>(
     host: &str,
     recon: &str,
     timeout_secs: u64,
+    drops: &DropLog,
     runner: F,
 ) -> CloudFacts
 where
-    F: Fn(String) -> Fut,
+    F: Fn((String, Vec<String>)) -> Fut,
     Fut: Future<Output = Option<String>>,
 {
     let mut facts = CloudFacts::default();
     let mut evidence_lines: Vec<String> = Vec::new();
 
-    let imds_v1_out = runner(imds_v1_command(timeout_secs)).await;
+    let (p, a) = imds_v1_command(timeout_secs);
+    let imds_v1_out = runner((p.to_string(), a)).await;
     if let Some(ref out) = imds_v1_out {
         if let Some(provider) = parse_imds_response(out) {
             facts.imds_accessible = true;
@@ -211,7 +280,8 @@ where
     }
 
     if facts.provider.is_none() {
-        let azure_out = runner(azure_imds_command(timeout_secs)).await;
+        let (p, a) = azure_imds_command(timeout_secs);
+        let azure_out = runner((p.to_string(), a)).await;
         if let Some(ref out) = azure_out {
             if parse_imds_response(out) == Some(CloudProvider::Azure) {
                 facts.imds_accessible = true;
@@ -225,7 +295,8 @@ where
     }
 
     if facts.provider.is_none() {
-        let gcp_out = runner(gcp_metadata_command(timeout_secs)).await;
+        let (p, a) = gcp_metadata_command(timeout_secs);
+        let gcp_out = runner((p.to_string(), a)).await;
         if let Some(ref out) = gcp_out {
             if parse_imds_response(out) == Some(CloudProvider::Gcp) {
                 facts.imds_accessible = true;
@@ -242,8 +313,8 @@ where
     for target in &targets {
         match target.provider {
             CloudProvider::Aws => {
-                let cmd = s3_bucket_acl_command(&target.name);
-                if let Some(ref headers) = runner(cmd).await {
+                let Some((p, a)) = s3_bucket_acl_command(&target.name, drops) else { continue };
+                if let Some(ref headers) = runner((p.to_string(), a)).await {
                     if let Some(status) = parse_http_status(headers) {
                         if status == 200 {
                             facts.loot.push(format!(
@@ -264,8 +335,8 @@ where
             CloudProvider::Azure => {
                 let parts: Vec<&str> = target.name.splitn(2, '/').collect();
                 if parts.len() == 2 {
-                    let cmd = azure_blob_anon_command(parts[0], parts[1]);
-                    if let Some(ref headers) = runner(cmd).await {
+                    let Some((p, a)) = azure_blob_anon_command(parts[0], parts[1], drops) else { continue };
+                    if let Some(ref headers) = runner((p.to_string(), a)).await {
                         if let Some(status) = parse_http_status(headers) {
                             if status == 200 {
                                 facts.loot.push(format!(
@@ -281,8 +352,8 @@ where
                 }
             }
             CloudProvider::Gcp => {
-                let cmd = gcs_bucket_command(&target.name);
-                if let Some(ref headers) = runner(cmd).await {
+                let Some((p, a)) = gcs_bucket_command(&target.name, drops) else { continue };
+                if let Some(ref headers) = runner((p.to_string(), a)).await {
                     if let Some(status) = parse_http_status(headers) {
                         if status == 200 {
                             facts.loot.push(format!(
@@ -308,52 +379,69 @@ where
 mod tests {
     use super::*;
 
+    fn drops() -> DropLog {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        DropLog::new(tx)
+    }
+
+    fn flat((p, a): (&str, Vec<String>)) -> String {
+        format!("{p} {}", a.join(" "))
+    }
+
     #[test]
     fn test_imds_v1_command() {
-        let cmd = imds_v1_command(5);
-        assert!(cmd.contains("-m 5"));
-        assert!(cmd.contains("169.254.169.254/latest/meta-data/"));
+        let (p, a) = imds_v1_command(5);
+        assert_eq!(p, "curl");
+        assert_eq!(&a[..3], &["-s", "-m", "5"]);
+        assert_eq!(a[3], "http://169.254.169.254/latest/meta-data/");
     }
 
     #[test]
     fn test_imds_v2_token_command() {
-        let cmd = imds_v2_token_command(3);
-        assert!(cmd.contains("-X PUT"));
-        assert!(cmd.contains("X-aws-ec2-metadata-token-ttl-seconds"));
+        let (p, a) = imds_v2_token_command(3);
+        assert_eq!(p, "curl");
+        assert!(a.windows(2).any(|w| w == ["-X", "PUT"]));
+        assert!(a.contains(&"X-aws-ec2-metadata-token-ttl-seconds: 21600".to_string()));
     }
 
     #[test]
     fn test_azure_imds_command() {
-        let cmd = azure_imds_command(5);
-        assert!(cmd.contains("Metadata:true"));
-        assert!(cmd.contains("api-version=2021-02-01"));
+        let (p, a) = azure_imds_command(5);
+        assert_eq!(p, "curl");
+        assert!(a.contains(&"Metadata:true".to_string()));
+        assert!(a.contains(&"http://169.254.169.254/metadata/instance?api-version=2021-02-01".to_string()));
     }
 
     #[test]
     fn test_gcp_metadata_command() {
-        let cmd = gcp_metadata_command(5);
-        assert!(cmd.contains("Metadata-Flavor: Google"));
-        assert!(cmd.contains("metadata.google.internal"));
+        let (p, a) = gcp_metadata_command(5);
+        assert_eq!(p, "curl");
+        assert!(a.contains(&"Metadata-Flavor: Google".to_string()));
+        assert!(a.contains(&"http://metadata.google.internal/computeMetadata/v1/".to_string()));
     }
 
     #[test]
     fn test_s3_bucket_acl_command() {
-        let cmd = s3_bucket_acl_command("my-bucket");
-        assert!(cmd.contains("my-bucket.s3.amazonaws.com"));
-        assert!(cmd.contains("-sI"));
+        let d = drops();
+        let (p, a) = s3_bucket_acl_command("my-bucket", &d).unwrap();
+        assert_eq!(p, "curl");
+        assert_eq!(a, vec!["-sI", "https://my-bucket.s3.amazonaws.com/"]);
     }
 
     #[test]
     fn test_azure_blob_anon_command() {
-        let cmd = azure_blob_anon_command("myaccount", "mycontainer");
-        assert!(cmd.contains("myaccount.blob.core.windows.net/mycontainer"));
-        assert!(cmd.contains("restype=container"));
+        let d = drops();
+        let (p, a) = azure_blob_anon_command("myaccount", "mycontainer", &d).unwrap();
+        assert_eq!(p, "curl");
+        assert_eq!(a, vec!["-sI", "https://myaccount.blob.core.windows.net/mycontainer?restype=container&comp=list"]);
     }
 
     #[test]
     fn test_gcs_bucket_command() {
-        let cmd = gcs_bucket_command("my-gcs-bucket");
-        assert!(cmd.contains("storage.googleapis.com/my-gcs-bucket"));
+        let d = drops();
+        let (p, a) = gcs_bucket_command("my-gcs-bucket", &d).unwrap();
+        assert_eq!(p, "curl");
+        assert_eq!(a, vec!["-sI", "https://storage.googleapis.com/my-gcs-bucket/"]);
     }
 
     #[test]
@@ -472,14 +560,32 @@ mod tests {
     }
 
     #[test]
-    fn test_sq_bare_sanitizes() {
-        assert_eq!(sq_bare("test;rm -rf"), "testrm -rf");
-        assert_eq!(sq_bare("clean-name"), "clean-name");
+    fn bucket_and_account_names_are_validated_not_rewritten() {
+        let d = drops();
+        assert_eq!(
+            flat(s3_bucket_acl_command("my-bucket", &d).unwrap()),
+            "curl -sI https://my-bucket.s3.amazonaws.com/"
+        );
+        assert!(s3_bucket_acl_command("bad;name", &d).is_none());
+        assert!(s3_bucket_acl_command("bad\"name", &d).is_none());
+        assert_eq!(
+            flat(azure_blob_anon_command("myaccount", "mycontainer", &d).unwrap()),
+            "curl -sI https://myaccount.blob.core.windows.net/mycontainer?restype=container&comp=list"
+        );
+        assert!(azure_blob_anon_command("myaccount", "bad;container", &d).is_none());
+        assert_eq!(
+            flat(gcs_bucket_command("my-gcs-bucket", &d).unwrap()),
+            "curl -sI https://storage.googleapis.com/my-gcs-bucket/"
+        );
+        assert!(gcs_bucket_command("bad name", &d).is_none());
+        assert_eq!(d.count(), 4);
     }
 
     #[tokio::test]
     async fn test_probe_cloud_imds_aws() {
-        let facts = probe_cloud("10.0.0.1", "", 3, |cmd| async move {
+        let d = drops();
+        let facts = probe_cloud("10.0.0.1", "", 3, &d, |(p, a): (String, Vec<String>)| async move {
+            let cmd = format!("{p} {}", a.join(" "));
             if cmd.contains("169.254.169.254/latest/meta-data") && !cmd.contains("PUT") {
                 Some("ami-id\ninstance-id\nhostname".into())
             } else {
@@ -493,7 +599,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_probe_cloud_azure_fallback() {
-        let facts = probe_cloud("10.0.0.1", "", 3, |cmd| async move {
+        let d = drops();
+        let facts = probe_cloud("10.0.0.1", "", 3, &d, |(p, a): (String, Vec<String>)| async move {
+            let cmd = format!("{p} {}", a.join(" "));
             if cmd.contains("Metadata:true") {
                 Some(r#"{"compute":{"azEnvironment":"AzurePublicCloud"}}"#.into())
             } else {
@@ -506,8 +614,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_probe_cloud_s3_public() {
+        let d = drops();
         let recon = "found https://leaky-bucket.s3.amazonaws.com/data.csv";
-        let facts = probe_cloud("10.0.0.1", recon, 3, |cmd| async move {
+        let facts = probe_cloud("10.0.0.1", recon, 3, &d, |(p, a): (String, Vec<String>)| async move {
+            let cmd = format!("{p} {}", a.join(" "));
             if cmd.contains("leaky-bucket.s3.amazonaws.com") {
                 Some("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n".into())
             } else {
@@ -520,7 +630,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_probe_cloud_no_imds() {
-        let facts = probe_cloud("10.0.0.1", "", 3, |_| async { None }).await;
+        let d = drops();
+        let facts = probe_cloud("10.0.0.1", "", 3, &d, |_| async { None }).await;
         assert!(!facts.imds_accessible);
         assert!(facts.provider.is_none());
         assert!(facts.loot.is_empty());

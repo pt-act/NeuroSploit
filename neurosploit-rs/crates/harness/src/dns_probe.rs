@@ -175,38 +175,151 @@ pub fn parse_dkim_selector(output: &str, selector: &str) -> Option<DkimInfo> {
     Some(DkimInfo { selector: selector.to_string(), key_type, key_bits })
 }
 
-pub fn zone_transfer_command(domain: &str, nameserver: &str) -> String {
-    format!("dig axfr @{} {} +noall +answer +nocmd", nameserver, domain)
+use crate::drop_log::{DropLog, DropReason};
+use crate::host_url_value_policy::{reject, safe_host, safe_url, url_host};
+
+fn dns_label(l: &str) -> bool {
+    !l.is_empty()
+        && l.len() <= 63
+        && !l.starts_with('-')
+        && !l.ends_with('-')
+        && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn record_query_command(domain: &str, record_type: &str) -> String {
-    format!("dig {} {} +short", domain, record_type)
+fn dns_owner(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.split('.').all(dns_label)
 }
 
-pub fn reverse_dns_command(ip: &str) -> String {
-    format!("dig -x {} +short", ip)
+fn valid_domain(s: &str) -> bool {
+    safe_host(s) || dns_owner(s)
 }
 
-pub fn dnssec_check_command(domain: &str) -> String {
-    format!("dig {} DNSKEY +dnssec +short", domain)
+fn valid_nameserver(s: &str) -> bool {
+    safe_host(s.trim_end_matches('.')) || dns_owner(s.trim_end_matches('.'))
 }
 
-pub fn dkim_query_command(domain: &str, selector: &str) -> String {
-    format!("dig {}._domainkey.{} TXT +short", selector, domain)
+pub fn zone_transfer_command(
+    domain: &str,
+    nameserver: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    if !valid_domain(domain) || !valid_nameserver(nameserver) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    Some((
+        "dig",
+        vec![
+            "axfr".into(),
+            format!("@{nameserver}"),
+            domain.into(),
+            "+noall".into(),
+            "+answer".into(),
+            "+nocmd".into(),
+        ],
+    ))
 }
 
-pub fn subdomain_enum_command(domain: &str) -> String {
-    format!("curl -s 'https://crt.sh/?q=%.{}&output=json' | grep -oP '\"name_value\":\"[^\"]+\"' | cut -d'\"' -f4 | sort -u", domain)
+pub fn record_query_command(
+    domain: &str,
+    record_type: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    if !valid_domain(domain) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    if !RECORD_TYPES.contains(&record_type) {
+        reject(drops, DropReason::UnsafeValue);
+        return None;
+    }
+    Some((
+        "dig",
+        vec![domain.into(), record_type.into(), "+short".into()],
+    ))
+}
+
+pub fn reverse_dns_command(ip: &str, drops: &DropLog) -> Option<(&'static str, Vec<String>)> {
+    if !safe_host(ip) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    Some(("dig", vec!["-x".into(), ip.into(), "+short".into()]))
+}
+
+pub fn dnssec_check_command(domain: &str, drops: &DropLog) -> Option<(&'static str, Vec<String>)> {
+    if !valid_domain(domain) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    Some((
+        "dig",
+        vec![domain.into(), "DNSKEY".into(), "+dnssec".into(), "+short".into()],
+    ))
+}
+
+pub fn dkim_query_command(
+    domain: &str,
+    selector: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    if !valid_domain(domain) || !dns_owner(selector) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let owner = format!("{selector}._domainkey.{domain}");
+    if !dns_owner(&owner) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    Some(("dig", vec![owner, "TXT".into(), "+short".into()]))
+}
+
+pub fn subdomain_enum_command(
+    domain: &str,
+    drops: &DropLog,
+) -> Option<Vec<(&'static str, Vec<String>)>> {
+    if !safe_host(domain) {
+        reject(drops, DropReason::UnsafeHost);
+        return None;
+    }
+    let url = format!("https://crt.sh/?q=%.{}&output=json", url_host(domain));
+    if !safe_url(&url) {
+        reject(drops, DropReason::UnsafeUrl);
+        return None;
+    }
+    Some(vec![
+        ("curl", vec!["-s".into(), url]),
+        ("grep", vec!["-oP".into(), "\"name_value\":\"[^\"]+\"".into()]),
+        ("cut", vec!["-d\"".into(), "-f4".into()]),
+    ])
+}
+
+/// `sort -u` is Rust glue after the crt.sh pipeline, not a spawned stage.
+pub fn parse_crt_names(output: &str) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for l in output.lines() {
+        let l = l.trim();
+        if !l.is_empty() {
+            set.insert(l.to_string());
+        }
+    }
+    set.into_iter().collect()
 }
 
 pub async fn probe_dns<F, Fut>(
     domain: &str,
     nameservers: &[String],
     _timeout_secs: u64,
+    drops: &DropLog,
     runner: F,
 ) -> DnsFacts
 where
-    F: Fn(String) -> Fut,
+    F: Fn((String, Vec<String>)) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
     let mut facts = DnsFacts::default();
@@ -214,8 +327,8 @@ where
 
     // 1. Query all standard record types
     for rtype in RECORD_TYPES {
-        let cmd = record_query_command(domain, rtype);
-        if let Some(output) = runner(cmd.clone()).await {
+        let Some(cmd) = record_query_command(domain, rtype, drops) else { continue };
+        if let Some(output) = runner((cmd.0.to_string(), cmd.1)).await {
             if !output.trim().is_empty() {
                 evidence_lines.push(format!("[{}] {}: {}", rtype, domain, output.trim()));
                 for line in output.lines() {
@@ -256,8 +369,12 @@ where
     }
 
     // 3. Query DMARC
-    let dmarc_cmd = record_query_command(&format!("_dmarc.{}", domain), "TXT");
-    if let Some(dmarc_output) = runner(dmarc_cmd).await {
+    let dmarc_cmd = record_query_command(&format!("_dmarc.{}", domain), "TXT", drops);
+    let dmarc_out = match dmarc_cmd {
+        Some((p, a)) => runner((p.to_string(), a)).await,
+        None => None,
+    };
+    if let Some(dmarc_output) = dmarc_out {
         let dmarc_txts: Vec<String> = dmarc_output.lines()
             .map(|l| l.trim().trim_matches('"').to_string())
             .filter(|l| !l.is_empty())
@@ -288,8 +405,8 @@ where
     };
 
     for ns in &ns_records {
-        let cmd = zone_transfer_command(domain, ns);
-        if let Some(output) = runner(cmd).await {
+        let Some(cmd) = zone_transfer_command(domain, ns, drops) else { continue };
+        if let Some(output) = runner((cmd.0.to_string(), cmd.1)).await {
             let trimmed = output.trim();
             if !trimmed.is_empty() && !trimmed.contains("Transfer failed") && !trimmed.contains("connection refused") && !trimmed.contains("; Transfer size") {
                 let axfr_records = parse_dig_output(trimmed);
@@ -309,8 +426,11 @@ where
     }
 
     // 5. DNSSEC check
-    let dnssec_cmd = dnssec_check_command(domain);
-    if let Some(output) = runner(dnssec_cmd).await {
+    let dnssec_out = match dnssec_check_command(domain, drops) {
+        Some((p, a)) => runner((p.to_string(), a)).await,
+        None => None,
+    };
+    if let Some(output) = dnssec_out {
         let trimmed = output.trim();
         facts.dnssec = !trimmed.is_empty() && !trimmed.contains("NXDOMAIN") && !trimmed.contains("SERVFAIL");
         if !facts.dnssec {
@@ -324,8 +444,8 @@ where
 
     // 6. DKIM selector probing
     for selector in DKIM_SELECTORS {
-        let cmd = dkim_query_command(domain, selector);
-        if let Some(output) = runner(cmd).await {
+        let Some(cmd) = dkim_query_command(domain, selector, drops) else { continue };
+        if let Some(output) = runner((cmd.0.to_string(), cmd.1)).await {
             if let Some(info) = parse_dkim_selector(&output, selector) {
                 evidence_lines.push(format!("[DKIM] selector={} type={} bits={:?}", selector, info.key_type, info.key_bits));
                 facts.dkim.push(info);
@@ -339,8 +459,8 @@ where
         .map(|r| r.value.clone())
         .collect();
     for ip in &a_records {
-        let cmd = reverse_dns_command(ip);
-        if let Some(output) = runner(cmd).await {
+        let Some(cmd) = reverse_dns_command(ip, drops) else { continue };
+        if let Some(output) = runner((cmd.0.to_string(), cmd.1)).await {
             let rdns = output.trim().to_string();
             if !rdns.is_empty() && !rdns.contains("NXDOMAIN") {
                 evidence_lines.push(format!("[rDNS] {} -> {}", ip, rdns));
@@ -497,39 +617,93 @@ mod tests {
         assert!(parse_dkim_selector("", "default").is_none());
     }
 
+    fn drops() -> DropLog {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        DropLog::new(tx)
+    }
+
     #[test]
     fn zone_transfer_command_format() {
-        let cmd = zone_transfer_command("example.com", "ns1.example.com");
-        assert!(cmd.contains("axfr"));
-        assert!(cmd.contains("@ns1.example.com"));
-        assert!(cmd.contains("example.com"));
+        let d = drops();
+        let (p, a) = zone_transfer_command("example.com", "ns1.example.com", &d).unwrap();
+        assert_eq!(p, "dig");
+        assert!(a.contains(&"axfr".to_string()));
+        assert!(a.contains(&"@ns1.example.com".to_string()));
+        assert!(a.contains(&"example.com".to_string()));
     }
 
     #[test]
     fn record_query_command_format() {
-        let cmd = record_query_command("example.com", "MX");
-        assert!(cmd.contains("example.com"));
-        assert!(cmd.contains("MX"));
-        assert!(cmd.contains("+short"));
+        let d = drops();
+        let (p, a) = record_query_command("example.com", "MX", &d).unwrap();
+        assert_eq!(p, "dig");
+        assert!(a.contains(&"example.com".to_string()));
+        assert!(a.contains(&"MX".to_string()));
+        assert!(a.contains(&"+short".to_string()));
     }
 
     #[test]
     fn reverse_dns_command_format() {
-        let cmd = reverse_dns_command("1.2.3.4");
-        assert!(cmd.contains("-x"));
-        assert!(cmd.contains("1.2.3.4"));
+        let d = drops();
+        let (p, a) = reverse_dns_command("1.2.3.4", &d).unwrap();
+        assert_eq!(p, "dig");
+        assert!(a.contains(&"-x".to_string()));
+        assert!(a.contains(&"1.2.3.4".to_string()));
     }
 
     #[test]
     fn dnssec_check_command_format() {
-        let cmd = dnssec_check_command("example.com");
-        assert!(cmd.contains("DNSKEY"));
-        assert!(cmd.contains("+dnssec"));
+        let d = drops();
+        let (p, a) = dnssec_check_command("example.com", &d).unwrap();
+        assert_eq!(p, "dig");
+        assert!(a.contains(&"DNSKEY".to_string()));
+        assert!(a.contains(&"+dnssec".to_string()));
+    }
+
+    #[test]
+    fn dkim_query_command_preserves_owner_as_one_element() {
+        let d = drops();
+        let (p, a) = dkim_query_command("example.com", "google", &d).unwrap();
+        assert_eq!(p, "dig");
+        assert_eq!(a[0], "google._domainkey.example.com");
+        assert_eq!(a[1], "TXT");
+    }
+
+    #[test]
+    fn crt_sh_pipeline_is_argv_stages_and_rust_dedup() {
+        let d = drops();
+        let stages = subdomain_enum_command("example.com", &d).unwrap();
+        assert_eq!(stages.len(), 3);
+        assert_eq!(stages[0].0, "curl");
+        assert_eq!(stages[1].0, "grep");
+        assert_eq!(stages[2].0, "cut");
+        assert_eq!(stages[0].1[1], "https://crt.sh/?q=%.example.com&output=json");
+        assert_eq!(parse_crt_names("b\na\nb\n"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn raw_ipv6_crt_url_brackets_once() {
+        let d = drops();
+        let raw = subdomain_enum_command("::1", &d).unwrap();
+        assert_eq!(raw[0].1[1], "https://crt.sh/?q=%.[::1]&output=json");
+        let br = subdomain_enum_command("[fd00::1]", &d).unwrap();
+        assert_eq!(br[0].1[1], "https://crt.sh/?q=%.[fd00::1]&output=json");
+    }
+
+    #[test]
+    fn hostile_dns_domains_drop_without_building() {
+        let d = drops();
+        assert!(record_query_command("example.com;id", "A", &d).is_none());
+        assert!(zone_transfer_command("example.com", "ns$(id)", &d).is_none());
+        assert!(subdomain_enum_command("bad\"host", &d).is_none());
+        assert_eq!(d.count(), 3);
     }
 
     #[tokio::test]
     async fn probe_dns_axfr_success_produces_loot() {
-        let runner = |cmd: String| async move {
+        let d = drops();
+        let runner = |(program, args): (String, Vec<String>)| async move {
+            let cmd = format!("{program} {}", args.join(" "));
             if cmd.contains("axfr") {
                 Some("sub.example.com.\t300\tIN\tA\t10.0.0.1\nmail.example.com.\t300\tIN\tA\t10.0.0.2\n".to_string())
             } else if cmd.contains("+short") && cmd.contains("NS") {
@@ -550,14 +724,16 @@ mod tests {
                 None
             }
         };
-        let facts = probe_dns("example.com", &[], 10, runner).await;
+        let facts = probe_dns("example.com", &[], 10, &d, runner).await;
         assert!(facts.zone_transfer.is_some());
         assert!(facts.loot.iter().any(|l| l.contains("axfr") && l.contains("ALLOWED")));
     }
 
     #[tokio::test]
     async fn probe_dns_permissive_spf_produces_loot() {
-        let runner = |cmd: String| async move {
+        let d = drops();
+        let runner = |(program, args): (String, Vec<String>)| async move {
+            let cmd = format!("{program} {}", args.join(" "));
             if cmd.contains("+short") && cmd.contains("TXT") && !cmd.contains("_dmarc") && !cmd.contains("_domainkey") {
                 Some("\"v=spf1 include:_spf.google.com ~all\"".to_string())
             } else if cmd.contains("_dmarc") {
@@ -568,7 +744,7 @@ mod tests {
                 None
             }
         };
-        let facts = probe_dns("example.com", &[], 10, runner).await;
+        let facts = probe_dns("example.com", &[], 10, &d, runner).await;
         assert!(facts.spf.is_some());
         assert!(facts.spf.as_ref().unwrap().permissive);
         assert!(facts.loot.iter().any(|l| l.contains("spf-permissive")));
@@ -576,7 +752,9 @@ mod tests {
 
     #[tokio::test]
     async fn probe_dns_no_dmarc_produces_loot() {
-        let runner = |cmd: String| async move {
+        let d = drops();
+        let runner = |(program, args): (String, Vec<String>)| async move {
+            let cmd = format!("{program} {}", args.join(" "));
             if cmd.contains("_dmarc") {
                 Some("".to_string())
             } else if cmd.contains("+short") && cmd.contains("TXT") && !cmd.contains("_domainkey") {
@@ -587,14 +765,16 @@ mod tests {
                 None
             }
         };
-        let facts = probe_dns("example.com", &[], 10, runner).await;
+        let facts = probe_dns("example.com", &[], 10, &d, runner).await;
         assert!(facts.dmarc.is_none());
         assert!(facts.loot.iter().any(|l| l.contains("no-dmarc")));
     }
 
     #[tokio::test]
     async fn probe_dns_no_dnssec_produces_loot() {
-        let runner = |cmd: String| async move {
+        let d = drops();
+        let runner = |(program, args): (String, Vec<String>)| async move {
+            let cmd = format!("{program} {}", args.join(" "));
             if cmd.contains("DNSKEY") {
                 Some("".to_string())
             } else if cmd.contains("_dmarc") {
@@ -605,14 +785,16 @@ mod tests {
                 None
             }
         };
-        let facts = probe_dns("example.com", &[], 10, runner).await;
+        let facts = probe_dns("example.com", &[], 10, &d, runner).await;
         assert!(!facts.dnssec);
         assert!(facts.loot.iter().any(|l| l.contains("no-dnssec")));
     }
 
     #[tokio::test]
     async fn probe_dns_collects_evidence() {
-        let runner = |cmd: String| async move {
+        let d = drops();
+        let runner = |(program, args): (String, Vec<String>)| async move {
+            let cmd = format!("{program} {}", args.join(" "));
             if cmd.contains("+short") && cmd.contains("A") && !cmd.contains("AAAA") && !cmd.contains("_dmarc") && !cmd.contains("_domainkey") {
                 Some("1.2.3.4".to_string())
             } else if cmd.contains("DNSKEY") {
@@ -621,7 +803,7 @@ mod tests {
                 None
             }
         };
-        let facts = probe_dns("example.com", &[], 10, runner).await;
+        let facts = probe_dns("example.com", &[], 10, &d, runner).await;
         assert!(!facts.evidence.is_empty());
     }
 }

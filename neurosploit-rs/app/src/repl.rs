@@ -6,7 +6,7 @@
 //! models, target/repo/auth/instructions, run history, and reports.
 
 use dialoguer::{theme::ColorfulTheme, MultiSelect};
-use harness::{agents, models::ModelRef, types::Finding, types::RunConfig};
+use harness::{agents, models::ModelRef, types::Finding, types::RunConfig, RunOutput};
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -125,6 +125,31 @@ struct ActiveRun {
     /// is open, so the two don't fight over the terminal and corrupt it. The
     /// stream is still ingested (feed/checkpoint), just not printed meanwhile.
     quiet: Arc<AtomicBool>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<BackgroundEnd>>,
+}
+
+impl ActiveRun {
+    async fn shutdown_and_join(mut self) -> BackgroundEnd {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        match self.handle.take() {
+            Some(handle) => handle.await.unwrap_or(BackgroundEnd::Interrupted),
+            None => BackgroundEnd::Interrupted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionExitKind { Eof, CtrlCQuit, SlashQuit }
+
+async fn shutdown_active_on_exit(_exit: SessionExitKind, active: Option<ActiveRun>) -> Option<BackgroundEnd> {
+    match active {
+        Some(a) => Some(a.shutdown_and_join().await),
+        None => None,
+    }
 }
 
 /// On-disk checkpoint of an in-flight run's findings/commands, written live so a
@@ -575,6 +600,7 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
     println!();
     let mut reader = Reader::new(base);
     let mut active: Option<ActiveRun> = None;
+    let exit_kind: SessionExitKind;
     let mut queue: Vec<String> = Vec::new(); // remaining targets for a multi-target /run
     // Commands to run before reading from the user — how an auto-resumed run
     // re-enters the normal dispatch instead of duplicating /continue's logic.
@@ -597,7 +623,7 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
         }
         println!("{}", context_prompt(&s)); // dim context line above the prompt
         let line = if pending.is_empty() {
-            let Some(l) = reader.read(PROMPT) else { println!("\n  bye."); break };
+            let Some(l) = reader.read(PROMPT) else { println!("\n  bye."); exit_kind = SessionExitKind::Eof; break };
             l
         } else {
             let l = pending.remove(0);
@@ -619,13 +645,14 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
                     }
                     "q" | "quit" => {
                         if let Some(a) = &active { a.cancel.store(true, Ordering::Relaxed); }
+                        exit_kind = SessionExitKind::CtrlCQuit;
                         save_session(&s); println!("  session saved → {} · findings checkpointed. bye.", proj_dir().display()); break;
                     }
                     _ => println!("  (keep running — /status to check, /stop to halt)"),
                 }
             } else {
                 match ask_line("  exit NeuroSploit? [y/N]:").trim().to_lowercase().as_str() {
-                    "y" | "yes" | "q" => { save_session(&s); println!("  session saved → {} · bye.", proj_dir().display()); break; }
+                    "y" | "yes" | "q" => { exit_kind = SessionExitKind::CtrlCQuit; save_session(&s); println!("  session saved → {} · bye.", proj_dir().display()); break; }
                     _ => {}
                 }
             }
@@ -1363,7 +1390,13 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
                 while let Some(line) = rx.recv().await {
                     if let Some(out) = crate::render_compact(&line) { println!("{out}"); }
                 }
-                let validated = task.await.unwrap_or_default();
+                let validated = match task.await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        println!("  \x1b[31m✗ validation interrupted before producing a result: {e}\x1b[0m");
+                        continue;
+                    }
+                };
                 // Persist: rewrite the run's findings + report, save history.
                 {
                     let mut h = history.lock().unwrap();
@@ -1523,6 +1556,7 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
                     if let Some(a) = &active { a.cancel.store(true, Ordering::Relaxed); }
                     println!("  ⏸ a run is active — requested stop; quitting.");
                 }
+                exit_kind = SessionExitKind::SlashQuit;
                 save_session(&s); println!("  session saved → {} · bye.", proj_dir().display()); break;
             }
             "/inscope" | "/policy" => {
@@ -1672,6 +1706,7 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
             other => println!("  '{other}' is listed but not implemented — please report this."),
         }
     }
+    let _ = shutdown_active_on_exit(exit_kind, active.take()).await;
     Ok(())
 }
 
@@ -1952,14 +1987,33 @@ async fn run(base: &Path, s: &Session, history: &mut Vec<RunRecord>) {
         M::White(_) => crate::run_engagement(base, cfg, false, true).await,
         M::Black(_) => crate::run_engagement(base, cfg, s.mcp, false).await,
     };
+    handle_foreground_result(result, &primary, mode, history, &mut |out| crate::print_findings(out));
+}
+
+enum ForegroundEnd { Denied, Recorded, Failed }
+
+fn handle_foreground_result(
+    result: anyhow::Result<RunOutput>,
+    primary: &str,
+    mode: &str,
+    history: &mut Vec<RunRecord>,
+    print: &mut dyn FnMut(&RunOutput),
+) -> ForegroundEnd {
     match result {
         Ok(out) => {
-            crate::print_findings(&out);
+            print(&out);
+            if out.denied.is_some() {
+                return ForegroundEnd::Denied;
+            }
             let id = history.len() + 1;
             println!("  ↳ saved as run #{id} — /results {id} · /report {id} · /status {id}");
-            history.push(RunRecord { id, mode: mode.into(), target: primary, workdir: out.workdir.clone(), findings: out.findings.clone() });
+            history.push(RunRecord { id, mode: mode.into(), target: primary.into(), workdir: out.workdir.clone(), findings: out.findings.clone() });
+            ForegroundEnd::Recorded
         }
-        Err(e) => println!("  \x1b[31m✗ run failed: {e}\x1b[0m"),
+        Err(e) => {
+            println!("  \x1b[31m✗ run failed: {e}\x1b[0m");
+            ForegroundEnd::Failed
+        }
     }
 }
 
@@ -2050,9 +2104,11 @@ async fn start_background(base: &Path, s: &Session, reader: &mut Reader,
     let quiet_task = quiet.clone();
     let sub_mcp = s.subscription && mcp; // for the "browser/tools never engaged" diagnostic
     let (live2, done2, hist2, choice2) = (live.clone(), done.clone(), history, choice.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let crate::Spawned { task, mut rx, workdir, .. } = sp;
+        let mut shutdown_rx = shutdown_rx;
         let mut last_saved = 0usize;
         let mut last_activity = Instant::now(); // last sign of PROGRESS (any activity)
         let mut last_tool_print = Instant::now() - std::time::Duration::from_secs(1); // throttle gate for ⌘/🌐/📄 lines
@@ -2063,6 +2119,7 @@ async fn start_background(base: &Path, s: &Session, reader: &mut Reader,
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = &mut shutdown_rx => { break; }
                 maybe = rx.recv() => {
                     let Some(line) = maybe else { break };
                     live2.lock().unwrap().ingest(&line);
@@ -2129,56 +2186,163 @@ async fn start_background(base: &Path, s: &Session, reader: &mut Reader,
                 }
             }
         }
-        let task_out = task.await.unwrap_or_default();
         let mode_choice = *choice2.lock().unwrap();
-
-        // Diagnostic: subscription + MCP but the agents never ran a single tool/
-        // browser action → the CLI almost certainly isn't logged in (or the MCP
-        // didn't engage), which is why nothing was found.
-        if sub_mcp && tool_events == 0 {
-            let _ = printer.print("\x1b[1;33m[!] no browser/tool activity was observed this run — the subscription CLI is likely NOT logged in (run `claude` → /login) or the Playwright MCP didn't start. That's usually why a run finds 0.\x1b[0m".to_string());
-        }
-
-        if mode_choice == StopMode::Discard {
-            std::fs::remove_dir_all(&workdir).ok();
-            clear_checkpoint();
-            let _ = printer.print(format!("\x1b[33m🗑 run discarded — {}\x1b[0m", workdir.display()));
-            done2.store(true, Ordering::Relaxed);
-            return;
-        }
-
-        // Raw → report from the unvalidated candidates we captured live.
-        let (mut findings, validated_word) = if mode_choice == StopMode::Raw {
-            let raw = live2.lock().unwrap().full.clone();
-            crate::report_raw(&target, &raw, &workdir);
-            (raw, "unvalidated")
-        } else {
-            let out = crate::finalize_run(task_out, &workdir);
-            (out.findings, "validated")
-        };
-        // Continued run (/continue on an interrupted run): fold the carried-forward
-        // prior findings back in (dedup by title+endpoint) and rewrite the report
-        // so the merged run shows everything found across both sessions.
-        if !seed.is_empty() {
-            findings = merge_findings(seed.clone(), findings);
-            crate::report_raw(&target, &findings, &workdir);
-        }
-
-        let id = {
-            let mut h = hist2.lock().unwrap();
-            let id = h.len() + 1;
-            h.push(RunRecord { id, mode: mode_s.into(), target, workdir: workdir.display().to_string(), findings: findings.clone() });
-            if let Ok(j) = serde_json::to_string_pretty(&*h) { harness::state::write_atomic(&proj_dir().join("runs.json"), j.as_bytes()).ok(); }
-            id
-        };
-        clear_checkpoint(); // run is now a completed RunRecord
-        let _ = printer.print(format!(
-            "\x1b[1;32m◀ run #{id} done — {} {} finding(s)\x1b[0m · /results {id} · /finding",
-            findings.len(), validated_word));
-        let _ = printer.print(format!("\x1b[36m  report: {}\x1b[0m", crate::report_url(&workdir)));
+        let end = settle_background_task(
+            task,
+            &target,
+            mode_s,
+            &workdir,
+            mode_choice,
+            seed,
+            live2.clone(),
+            &hist2,
+            sub_mcp,
+            tool_events,
+            &mut |line| { let _ = printer.print(line); },
+            &mut |p| { std::fs::remove_dir_all(p).ok(); },
+            &mut |t, f, w| crate::report_raw(t, f, w),
+            &mut || clear_checkpoint(),
+            &mut |h| {
+                if let Ok(j) = serde_json::to_string_pretty(h) {
+                    harness::state::write_atomic(&proj_dir().join("runs.json"), j.as_bytes()).ok();
+                }
+            },
+        ).await;
         done2.store(true, Ordering::Relaxed);
+        end
     });
-    Some(ActiveRun { live, cancel, soft, done, choice, paused, resume, fallback, quiet })
+    Some(ActiveRun { live, cancel, soft, done, choice, paused, resume, fallback, quiet,
+        shutdown: Some(shutdown_tx), handle: Some(handle) })
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum BackgroundEnd { Denied, Discarded, Completed, Interrupted }
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_background_task<F, Rm, Rp, Cc, Sh>(
+    task: tokio::task::JoinHandle<RunOutput>,
+    target: &str,
+    mode_s: &str,
+    workdir: &Path,
+    mode_choice: StopMode,
+    seed: Vec<Finding>,
+    live: Arc<Mutex<RunLive>>,
+    history: &Arc<Mutex<Vec<RunRecord>>>,
+    sub_mcp: bool,
+    tool_events: usize,
+    print: &mut F,
+    remove_dir: &mut Rm,
+    report_raw: &mut Rp,
+    clear_checkpoint: &mut Cc,
+    save_history: &mut Sh,
+) -> BackgroundEnd
+where
+    F: FnMut(String) + Send,
+    Rm: FnMut(&Path) + Send,
+    Rp: FnMut(&str, &[Finding], &Path) + Send,
+    Cc: FnMut() + Send,
+    Sh: FnMut(&[RunRecord]) + Send,
+{
+    match crate::abort_and_classify(task).await {
+        crate::RunCompletion::Output(task_out) => {
+            let live_findings = live.lock().unwrap().full.clone();
+            finish_background_run(
+                target,
+                mode_s,
+                task_out,
+                workdir,
+                mode_choice,
+                seed,
+                live_findings,
+                history,
+                sub_mcp,
+                tool_events,
+                print,
+                remove_dir,
+                report_raw,
+                clear_checkpoint,
+                save_history,
+            )
+        }
+        crate::RunCompletion::Interrupted => {
+            let _ = crate::write_status_checked(workdir, "interrupted", "");
+            print(format!(
+                "\x1b[31m✗ run interrupted before producing a result\x1b[0m — {}",
+                workdir.display()
+            ));
+            BackgroundEnd::Interrupted
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_background_run(
+    target: &str,
+    mode_s: &str,
+    task_out: RunOutput,
+    workdir: &Path,
+    mode_choice: StopMode,
+    seed: Vec<Finding>,
+    live_findings: Vec<Finding>,
+    history: &Arc<Mutex<Vec<RunRecord>>>,
+    sub_mcp: bool,
+    tool_events: usize,
+    print: &mut dyn FnMut(String),
+    remove_dir: &mut dyn FnMut(&Path),
+    report_raw: &mut dyn FnMut(&str, &[Finding], &Path),
+    clear_checkpoint: &mut dyn FnMut(),
+    save_history: &mut dyn FnMut(&[RunRecord]),
+) -> BackgroundEnd {
+    if let Some(code) = task_out.denied.clone() {
+        let out = crate::finalize_run(task_out, workdir);
+        let surfaced = out.denied.as_deref().unwrap_or(&code);
+        print(format!("\x1b[1;31m⛔ RUN REFUSED\x1b[0m — {surfaced}"));
+        return BackgroundEnd::Denied;
+    }
+
+    if sub_mcp && tool_events == 0 {
+        print("\x1b[1;33m[!] no browser/tool activity was observed this run — the subscription CLI is likely NOT logged in (run `claude` → /login) or the Playwright MCP didn't start. That's usually why a run finds 0.\x1b[0m".to_string());
+    }
+
+    if mode_choice == StopMode::Discard {
+        remove_dir(workdir);
+        clear_checkpoint();
+        print(format!("\x1b[33m🗑 run discarded — {}\x1b[0m", workdir.display()));
+        return BackgroundEnd::Discarded;
+    }
+
+    let (mut findings, validated_word) = if mode_choice == StopMode::Raw {
+        let raw = live_findings;
+        report_raw(target, &raw, workdir);
+        (raw, "unvalidated")
+    } else {
+        let out = crate::finalize_run(task_out, workdir);
+        (out.findings, "validated")
+    };
+    if !seed.is_empty() {
+        findings = merge_findings(seed, findings);
+        report_raw(target, &findings, workdir);
+    }
+
+    let (id, snapshot) = {
+        let mut h = history.lock().unwrap();
+        let id = h.len() + 1;
+        h.push(RunRecord {
+            id,
+            mode: mode_s.into(),
+            target: target.to_string(),
+            workdir: workdir.display().to_string(),
+            findings: findings.clone(),
+        });
+        (id, h.clone())
+    };
+    save_history(&snapshot);
+    clear_checkpoint();
+    print(format!(
+        "\x1b[1;32m◀ run #{id} done — {} {} finding(s)\x1b[0m · /results {id} · /finding",
+        findings.len(), validated_word));
+    print(format!("\x1b[36m  report: {}\x1b[0m", crate::report_url(workdir)));
+    BackgroundEnd::Completed
 }
 
 /// Merge two finding sets, deduping by (title, endpoint) — used to carry a prior
@@ -3432,4 +3596,326 @@ mod nl_tests {
             );
         }
     }
+}
+
+
+#[cfg(test)]
+pub(crate) fn verify_sec004b_repl_denial() {
+    let code = "DENY_TARGET_OUTSIDE_GRANT: target has no host";
+    let temp_root = std::env::temp_dir().join(format!(
+        "ns-sec004b-repl-{}-{}",
+        std::process::id(),
+        crate::now_ts_pub(),
+    ));
+    std::fs::create_dir_all(&temp_root).unwrap();
+
+    // Foreground denied result: refusal printed, no history/record/report, no spawn.
+    let fg_dir = temp_root.join("fg");
+    std::fs::create_dir_all(&fg_dir).unwrap();
+    std::fs::write(fg_dir.join("keep.txt"), b"keep").unwrap();
+    crate::write_status_pub(&fg_dir, "denied", &format!("\"reason\":{}", serde_json::to_string(code).unwrap()));
+    let fg_out = RunOutput {
+        target: "http://".into(),
+        workdir: fg_dir.display().to_string(),
+        denied: Some(code.into()),
+        ..Default::default()
+    };
+    let mut history: Vec<RunRecord> = Vec::new();
+    let mut printed = Vec::new();
+    let mut print = |out: &RunOutput| {
+        let mut buf = Vec::new();
+        crate::print_findings_to(out, &mut buf, &mut printed);
+        assert!(buf.is_empty());
+    };
+    let end = handle_foreground_result(Ok(fg_out), "http://", "black", &mut history, &mut print);
+    assert!(matches!(end, ForegroundEnd::Denied));
+    let fg_text = String::from_utf8(printed).unwrap();
+    assert!(fg_text.contains("RUN REFUSED") && fg_text.contains(code), "fg refusal: {fg_text}");
+    assert!(history.is_empty(), "denied foreground run recorded history");
+    assert!(fg_dir.join("keep.txt").is_file());
+    let status: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fg_dir.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status["state"], "denied");
+    assert_eq!(status["reason"], code);
+    for f in ["report.md", "report.json", "report.html", "report.pdf"] {
+        assert!(!fg_dir.join(f).exists(), "denied foreground run wrote {f}");
+    }
+
+    // Background denied under every stop-mode choice (including discard and seeded continuation).
+    let drives: Vec<(&str, StopMode, Vec<Finding>)> = vec![
+        ("run", StopMode::Run, Vec::new()),
+        ("run-seeded", StopMode::Run, vec![Finding { title: "prior".into(), endpoint: "https://a.test".into(), ..Default::default() }]),
+        ("raw", StopMode::Raw, vec![Finding { title: "live".into(), endpoint: "https://b.test".into(), ..Default::default() }]),
+        ("discard", StopMode::Discard, Vec::new()),
+    ];
+    for (label, mode_choice, seed) in drives {
+        let bg_dir = temp_root.join(format!("bg-{label}"));
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        std::fs::write(bg_dir.join("keep.txt"), b"keep").unwrap();
+        let out = RunOutput {
+            target: "http://".into(),
+            workdir: bg_dir.display().to_string(),
+            denied: Some(code.into()),
+            ..Default::default()
+        };
+        let bg_history = Arc::new(Mutex::new(Vec::<RunRecord>::new()));
+        let mut lines: Vec<String> = Vec::new();
+        let mut removed = 0usize;
+        let mut report_raw_calls = 0usize;
+        let mut cleared = 0usize;
+        let mut saves = 0usize;
+        let end = finish_background_run(
+            "http://",
+            "black",
+            out,
+            &bg_dir,
+            mode_choice,
+            seed,
+            vec![Finding { title: "live".into(), endpoint: "https://b.test".into(), ..Default::default() }],
+            &bg_history,
+            true,
+            0,
+            &mut |line| lines.push(line),
+            &mut |_p| { removed += 1; },
+            &mut |_t, _f, _w| { report_raw_calls += 1; },
+            &mut || { cleared += 1; },
+            &mut |_h| { saves += 1; },
+        );
+        assert!(matches!(end, BackgroundEnd::Denied), "{label}: denial lost to another branch");
+        assert_eq!(lines.len(), 1, "{label}: extra output after refusal: {lines:?}");
+        assert!(lines[0].contains("RUN REFUSED") && lines[0].contains(code), "{label}: {}", lines[0]);
+        assert!(!lines[0].contains("done") && !lines[0].contains("COMPLETE") && !lines[0].contains("discarded") && !lines[0].contains("report:"), "{label}: {}", lines[0]);
+        assert_eq!(removed, 0, "{label}: denied run removed workdir");
+        assert_eq!(report_raw_calls, 0, "{label}: denied run wrote a report");
+        assert_eq!(cleared, 0, "{label}: denied run cleared checkpoint");
+        assert_eq!(saves, 0, "{label}: denied run saved history");
+        assert!(bg_history.lock().unwrap().is_empty(), "{label}: denied run entered history");
+        let status: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(bg_dir.join("status.json")).unwrap()).unwrap();
+        assert_eq!(status["state"], "denied", "{label}");
+        assert_eq!(status["reason"], code, "{label}");
+        assert_ne!(status["state"], "stopped-raw", "{label}");
+        assert_ne!(status["state"], "discarded", "{label}");
+        assert_ne!(status["state"], "complete", "{label}");
+        assert!(bg_dir.join("keep.txt").is_file(), "{label}: sentinel removed");
+        for f in ["report.md", "report.json", "report.html", "report.pdf", "findings.json"] {
+            assert!(!bg_dir.join(f).exists(), "{label}: denied background run wrote {f}");
+        }
+    }
+    // R4: denial status persistence failure must remain non-success and expose the failure.
+    {
+        let missing = temp_root.join("missing-bg");
+        let out = RunOutput {
+            target: "http://".into(),
+            workdir: missing.display().to_string(),
+            denied: Some(code.into()),
+            ..Default::default()
+        };
+        let bg_history = Arc::new(Mutex::new(Vec::<RunRecord>::new()));
+        let mut lines: Vec<String> = Vec::new();
+        let mut removed = 0usize;
+        let mut report_raw_calls = 0usize;
+        let mut cleared = 0usize;
+        let mut saves = 0usize;
+        let end = finish_background_run(
+            "http://", "black", out, &missing, StopMode::Run, Vec::new(), Vec::new(),
+            &bg_history, false, 0,
+            &mut |line| lines.push(line),
+            &mut |_p| { removed += 1; },
+            &mut |_t, _f, _w| { report_raw_calls += 1; },
+            &mut || { cleared += 1; },
+            &mut |_h| { saves += 1; },
+        );
+        assert!(matches!(end, BackgroundEnd::Denied));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(code) && lines[0].contains("denial status not persisted"), "{}", lines[0]);
+        assert!(!lines[0].contains("done") && !lines[0].contains("COMPLETE") && !lines[0].contains("discarded"));
+        assert!(!missing.join("status.json").exists(), "failure drive unexpectedly persisted status");
+        assert_eq!(removed, 0);
+        assert_eq!(report_raw_calls, 0);
+        assert_eq!(cleared, 0);
+        assert_eq!(saves, 0);
+        assert!(bg_history.lock().unwrap().is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn sec004b_repl_denial_ownership() {
+    verify_sec004b_repl_denial();
+}
+
+#[cfg(test)]
+fn spawn_test_active(
+    task: tokio::task::JoinHandle<RunOutput>,
+    workdir: std::path::PathBuf,
+    history: Arc<Mutex<Vec<RunRecord>>>,
+    lines: Arc<Mutex<Vec<String>>>,
+    removed: Arc<std::sync::atomic::AtomicUsize>,
+    reports: Arc<std::sync::atomic::AtomicUsize>,
+    cleared: Arc<std::sync::atomic::AtomicUsize>,
+    saves: Arc<std::sync::atomic::AtomicUsize>,
+) -> ActiveRun {
+    let live = Arc::new(Mutex::new(RunLive {
+        target: "http://".into(), mode: "black", phase: "starting".into(),
+        started: Instant::now(), findings: vec![], full: vec![], commands: vec![],
+        agents: 0, agents_done: 0, last: String::new(), lines: 0, feed: vec![],
+    }));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let soft = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let choice = Arc::new(Mutex::new(StopMode::Run));
+    let paused = Arc::new(AtomicBool::new(false));
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let fallback = Arc::new(Mutex::new(Vec::new()));
+    let quiet = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let live2 = live.clone();
+    let done2 = done.clone();
+    let hist2 = history;
+    let handle = tokio::spawn(async move {
+        let mut shutdown_rx = shutdown_rx;
+        let _ = (&mut shutdown_rx).await;
+        let wd = workdir.clone();
+        let end = settle_background_task(
+            task, "http://", "black", &wd, StopMode::Run, Vec::new(),
+            live2, &hist2, false, 0,
+            &mut |line| lines.lock().unwrap().push(line),
+            &mut |_p| { removed.fetch_add(1, Ordering::SeqCst); },
+            &mut |_t, _f, _w| { reports.fetch_add(1, Ordering::SeqCst); },
+            &mut || { cleared.fetch_add(1, Ordering::SeqCst); },
+            &mut |_h| { saves.fetch_add(1, Ordering::SeqCst); },
+        ).await;
+        done2.store(true, Ordering::Relaxed);
+        end
+    });
+    ActiveRun {
+        live, cancel, soft, done, choice, paused, resume, fallback, quiet,
+        shutdown: Some(shutdown_tx), handle: Some(handle),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_sec004b_repl_exit_ownership() {
+    let code = "DENY_TARGET_OUTSIDE_GRANT: target has no host";
+    let root = std::env::temp_dir().join(format!(
+        "ns-sec004b-repl-exit-{}-{}",
+        std::process::id(),
+        crate::now_ts_pub(),
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    for kind in [SessionExitKind::SlashQuit, SessionExitKind::CtrlCQuit, SessionExitKind::Eof] {
+        let tag = format!("{kind:?}");
+
+        // Completed denied task: exit owner joins and finalizes denial, no success/raw/seed/history.
+        {
+            let dir = root.join(format!("{tag}-denied"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
+            let out = RunOutput {
+                target: "http://".into(), workdir: dir.display().to_string(),
+                denied: Some(code.into()), ..Default::default()
+            };
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                let _ = ready_tx.send(());
+                out
+            });
+            ready_rx.await.unwrap();
+            tokio::task::yield_now().await;
+
+            let history = Arc::new(Mutex::new(Vec::<RunRecord>::new()));
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reports = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cleared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let active = spawn_test_active(
+                task, dir.clone(), history.clone(), lines.clone(),
+                removed.clone(), reports.clone(), cleared.clone(), saves.clone(),
+            );
+            let end = shutdown_active_on_exit(kind, Some(active)).await;
+            assert_eq!(end, Some(BackgroundEnd::Denied), "{tag}: denied task lost on exit");
+            let got = lines.lock().unwrap().clone();
+            assert_eq!(got.len(), 1, "{tag}: expected only refusal line, got {got:?}");
+            assert!(got[0].contains("RUN REFUSED") && got[0].contains(code), "{tag}: {}", got[0]);
+            assert!(!got[0].contains("done") && !got[0].contains("COMPLETE")
+                && !got[0].contains("discarded") && !got[0].contains("report:"), "{tag}: {}", got[0]);
+            assert_eq!(removed.load(Ordering::SeqCst), 0, "{tag}");
+            assert_eq!(reports.load(Ordering::SeqCst), 0, "{tag}: raw/report side effect");
+            assert_eq!(cleared.load(Ordering::SeqCst), 0, "{tag}");
+            assert_eq!(saves.load(Ordering::SeqCst), 0, "{tag}: runs.json/history write");
+            assert!(history.lock().unwrap().is_empty(), "{tag}: new RunRecord on exit");
+            assert!(!root.join("runs.json").exists(), "{tag}: runs.json written");
+            let status: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+            assert_eq!(status["state"], "denied", "{tag}");
+            assert_eq!(status["reason"], code, "{tag}");
+            assert!(dir.join("keep.txt").is_file(), "{tag}");
+            for f in ["report.md", "report.json", "report.html", "report.pdf"] {
+                assert!(!dir.join(f).exists(), "{tag}: wrote {f}");
+            }
+        }
+
+        // Unfinished/no-output task: exit owner stops/joins, interruption/error not denial/complete.
+        {
+            let dir = root.join(format!("{tag}-pending"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
+            let task = tokio::spawn(async { std::future::pending::<RunOutput>().await });
+            let history = Arc::new(Mutex::new(Vec::<RunRecord>::new()));
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reports = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cleared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let active = spawn_test_active(
+                task, dir.clone(), history.clone(), lines.clone(),
+                removed.clone(), reports.clone(), cleared.clone(), saves.clone(),
+            );
+            let end = shutdown_active_on_exit(kind, Some(active)).await;
+            assert_eq!(end, Some(BackgroundEnd::Interrupted), "{tag}: unfinished task misclassified");
+            let got = lines.lock().unwrap().clone();
+            assert_eq!(got.len(), 1, "{tag}: expected one interruption line, got {got:?}");
+            assert!(got[0].contains("interrupted"), "{tag}: {}", got[0]);
+            assert!(!got[0].contains("RUN REFUSED") && !got[0].contains("done")
+                && !got[0].contains("COMPLETE") && !got[0].contains("discarded")
+                && !got[0].contains("report:"), "{tag}: {}", got[0]);
+            assert_eq!(removed.load(Ordering::SeqCst), 0, "{tag}");
+            assert_eq!(reports.load(Ordering::SeqCst), 0, "{tag}");
+            assert_eq!(cleared.load(Ordering::SeqCst), 0, "{tag}");
+            assert_eq!(saves.load(Ordering::SeqCst), 0, "{tag}");
+            assert!(history.lock().unwrap().is_empty(), "{tag}: new RunRecord for interrupted run");
+            assert!(!root.join("runs.json").exists(), "{tag}: runs.json written");
+            let status: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+            assert_eq!(status["state"], "interrupted", "{tag}: no-output interruption relabeled");
+            assert_ne!(status["state"], "denied", "{tag}");
+            assert_ne!(status["state"], "complete", "{tag}");
+            assert!(dir.join("keep.txt").is_file(), "{tag}");
+            for f in ["report.md", "report.json", "report.html", "report.pdf"] {
+                assert!(!dir.join(f).exists(), "{tag}: wrote {f}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    let src = include_str!("repl.rs");
+    assert!(src.contains("handle: Option<tokio::task::JoinHandle<BackgroundEnd>>"),
+        "ActiveRun must own the background completion join handle");
+    assert!(src.contains("shutdown: Option<tokio::sync::oneshot::Sender<()>>"),
+        "ActiveRun must own the shutdown signal");
+    assert!(src.contains("shutdown_active_on_exit(exit_kind, active.take())"),
+        "session return must join the active background completion owner");
+    for marker in ["SessionExitKind::SlashQuit", "SessionExitKind::CtrlCQuit", "SessionExitKind::Eof"] {
+        assert!(src.contains(marker), "missing exit ownership marker {marker}");
+    }
+    let forbidden_default_join = ["task.await", ".unwrap_or_default()"].concat();
+    assert!(!src.contains(&forbidden_default_join),
+        "failed background join must not default to clean output");
+}
+
+#[tokio::test]
+async fn sec004b_repl_exit_ownership() {
+    verify_sec004b_repl_exit_ownership().await;
 }

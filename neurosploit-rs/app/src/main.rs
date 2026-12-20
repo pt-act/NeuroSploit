@@ -14,6 +14,8 @@ mod keycli;
 mod rectify;
 mod repl;
 mod tui;
+#[cfg(test)]
+mod sec004b_tests;
 
 use clap::{Parser, Subcommand};
 mod mcp;
@@ -1504,12 +1506,12 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Network { target, a } => {
             let cfg = build_infra_cfg(&cli, &target, a, "network").await?;
             let out = run_mode(&base, cfg, false, Mode::Host).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Ad { target, a } => {
             let cfg = build_infra_cfg(&cli, &target, a, "ad").await?;
             let out = run_mode(&base, cfg, false, Mode::Host).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Cloud { provider, label, aws_profile, region, subscription_id, tenant, project, a } => {
             let prov = harness::profile::normalize_provider(&provider)
@@ -1532,7 +1534,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             let out = run_mode(&base, cfg, false, Mode::Host).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Key { cmd } => { keycli::handle(&base, cmd).await?; }
         Cmd::Provider { cmd } => { keycli::handle_provider(&base, cmd)?; }
@@ -1669,10 +1671,11 @@ async fn main() -> anyhow::Result<()> {
                         if cfg.stealth && cfg.recon_intensity > 2 { cfg.recon_intensity = 2; }
             apply_creds(&mut cfg, creds.as_deref()).await;
             let out = run_engagement(&base, cfg, mcp, false).await?;
-            print_findings(&out);
-            if let Some(code) = &out.denied { anyhow::bail!("{code}"); }
-            let ig = harness::integrations::Integrations::load(&repl::proj_dir());
-            post_integrations(&ig, &url, &out, jira, false, None).await;
+            report_run(&out)?;
+            cli_tail(Box::pin(async {
+                let ig = harness::integrations::Integrations::load(&repl::proj_dir());
+                post_integrations(&ig, &url, &out, jira, false, None).await;
+            }) as TailFut<'_, ()>, None).await?;
         }
         Cmd::Whitebox { path, models, max_agents, vote_n, chain_depth, recon, quick, research, offline, subscription, jira, only, verbose } => {
             let path = resolve_source(&base, &path)?; // local path OR github URL/owner/repo
@@ -1691,9 +1694,11 @@ async fn main() -> anyhow::Result<()> {
                 cfg.models = models;
             }
             let out = run_engagement(&base, cfg, false, true).await?;
-            print_findings(&out);
-            let ig = harness::integrations::Integrations::load(&repl::proj_dir());
-            post_integrations(&ig, &path, &out, jira, false, None).await;
+            report_run(&out)?;
+            cli_tail(Box::pin(async {
+                let ig = harness::integrations::Integrations::load(&repl::proj_dir());
+                post_integrations(&ig, &path, &out, jira, false, None).await;
+            }) as TailFut<'_, ()>, None).await?;
         }
         Cmd::Greybox { repo, url, models, creds, focus, max_agents, vote_n, chain_depth, recon, quick, research, offline, subscription, mcp, only, verbose } => {
             let repo = resolve_source(&base, &repo)?; // local path OR github URL/owner/repo
@@ -1720,7 +1725,7 @@ async fn main() -> anyhow::Result<()> {
             }
             apply_creds(&mut cfg, creds.as_deref()).await;
             let out = run_greybox_engagement(&base, cfg, mcp).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Tui { url, models, repo, creds, focus, max_agents, vote_n, chain_depth, recon, subscription, mcp } => {
             let repo = match repo { Some(r) => Some(resolve_source(&base, &r)?), None => None }; // github URL ok
@@ -1771,7 +1776,7 @@ async fn main() -> anyhow::Result<()> {
             }
             if !models.is_empty() { cfg.models = models; }
             let out = run_mode(&base, cfg, false, Mode::Mobile).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Container { image, models, max_agents, vote_n, offline, subscription, focus, verbose } => {
             let mut cfg = RunConfig::new(&image);
@@ -1785,7 +1790,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.instructions = focus;
             if !models.is_empty() { cfg.models = models; }
             let out = run_mode(&base, cfg, false, Mode::Container).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Host { target, models, creds, focus, max_agents, vote_n, chain_depth, recon, offline, subscription, verbose } => {
             let mut cfg = RunConfig::new(&target);
@@ -1829,7 +1834,7 @@ async fn main() -> anyhow::Result<()> {
             }
                         if cfg.stealth && cfg.recon_intensity > 2 { cfg.recon_intensity = 2; }
             let out = run_mode(&base, cfg, false, Mode::Host).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Aitest { url, models, auth, focus, max_agents, vote_n, offline, subscription, verbose } => {
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
@@ -1847,7 +1852,7 @@ async fn main() -> anyhow::Result<()> {
             apply_collection(&mut cfg, cli.collection.as_deref())?;
             if !models.is_empty() { cfg.models = models; }
             let out = run_mode(&base, cfg, false, Mode::Ai).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Skills { path, models, vote_n, offline, subscription, verbose } => {
             let path = resolve_source(&base, &path)?; // local path OR github URL
@@ -1858,7 +1863,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.verbose = verbose;
             if !models.is_empty() { cfg.models = models; }
             let out = run_mode(&base, cfg, false, Mode::Skills).await?;
-            print_findings(&out);
+            report_run(&out)?;
         }
         Cmd::Pr { repo, number, models, vote_n, chain_depth, recon, subscription, comment, fail_on, jira, verbose } => {
             let ig = harness::integrations::Integrations::load(&repl::proj_dir());
@@ -1874,18 +1879,16 @@ async fn main() -> anyhow::Result<()> {
             cfg.instructions = Some(format!("This is the code of pull request #{number} of {owner_repo}. Focus on vulnerabilities introduced or touched by this change."));
             if !models.is_empty() { cfg.models = models; }
             let out = run_engagement(&base, cfg, false, true).await?;
-            print_findings(&out);
-            post_integrations(&ig, &format!("{owner_repo}#{number}"), &out, jira, comment, Some((&owner_repo, number))).await;
-            // Security gate: block the PR when a confirmed finding is >= threshold.
-            if let Some(thresh) = fail_on.as_deref() {
-                let blocked = gate_pr(&ig, &owner_repo, number, &out, thresh).await;
-                if blocked {
-                    eprintln!("  \x1b[1;31m⛔ PR gate: confirmed finding ≥ {thresh} — blocking (exit 2)\x1b[0m");
-                    std::process::exit(2);
-                } else {
-                    println!("  \x1b[1;32m✓ PR gate: nothing ≥ {thresh} — clear\x1b[0m");
-                }
-            }
+            report_run(&out)?;
+            let gate = fail_on.as_deref().map(|thresh| {
+                (
+                    thresh,
+                    Box::pin(gate_pr(&ig, &owner_repo, number, &out, thresh)) as TailFut<'_, bool>,
+                )
+            });
+            cli_tail(Box::pin(async {
+                post_integrations(&ig, &format!("{owner_repo}#{number}"), &out, jira, comment, Some((&owner_repo, number))).await;
+            }) as TailFut<'_, ()>, gate).await?;
         }
         Cmd::Watch { repo, branch, interval, models, subscription, jira, verbose } => {
             let ig = harness::integrations::Integrations::load(&repl::proj_dir());
@@ -1908,8 +1911,10 @@ async fn main() -> anyhow::Result<()> {
                             cfg.verbose = verbose;
                             if !models.is_empty() { cfg.models = models.clone(); }
                             if let Ok(out) = run_engagement(&base, cfg, false, true).await {
-                                print_findings(&out);
-                                post_integrations(&ig, &format!("{owner_repo}@{short}"), &out, jira, false, None).await;
+                                report_run(&out)?;
+                                cli_tail(Box::pin(async {
+                                    post_integrations(&ig, &format!("{owner_repo}@{short}"), &out, jira, false, None).await;
+                                }) as TailFut<'_, ()>, None).await?;
                             }
                         }
                         last = sha;
@@ -1949,7 +1954,17 @@ async fn main() -> anyhow::Result<()> {
 // Helpers the TUI module reuses.
 pub(crate) fn now_ts_pub() -> u64 { now_ts() }
 pub(crate) fn sanitize_pub(s: &str) -> String { sanitize(s) }
-pub(crate) fn write_status_pub(workdir: &Path, state: &str, extra: &str) { write_status(workdir, state, extra); }
+#[cfg(test)]
+pub(crate) fn write_status_pub(workdir: &Path, state: &str, extra: &str) { let _ = write_status_checked(workdir, state, extra); }
+
+pub(crate) fn denial_persist_failure(code: &str, err: &impl std::fmt::Display) -> String {
+    format!("{code} [denial status not persisted: {err}]")
+}
+
+pub(crate) fn persist_denied_status(workdir: &Path, code: &str) -> std::io::Result<()> {
+    let reason = serde_json::to_string(code).unwrap_or_else(|_| format!("\"{code}\""));
+    write_status_checked(workdir, "denied", &format!("\"reason\":{reason}"))
+}
 
 /// Load a creds.yaml into the run config. Direct material (jwt/header/cookie) is
 /// used as-is; a `login:` flow is EXECUTED now (real HTTP) to capture a live
@@ -2302,19 +2317,85 @@ pub(crate) fn finalize_run(mut out: RunOutput, workdir: &Path) -> RunOutput {
     if out.target.is_empty() {
         out.target = workdir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
     }
+    if let Some(code) = out.denied.clone() {
+        if let Err(e) = persist_denied_status(workdir, &code) {
+            out.denied = Some(denial_persist_failure(&code, &e));
+        }
+        return out;
+    }
     let _ = harness::report::write_all(&out.target, &out.findings, workdir); // md + json + html + pdf
     write_status(workdir, "complete", &format!("\"findings\":{},\"agents_ran\":{}", out.findings.len(), out.agents_ran.len()));
     out
 }
 
+/// Shared CLI dispatch helper: print the findings/refusal summary, then turn a
+/// refused run into the one non-zero exit helper path. A printer alone is not
+/// an exit; this is the only site in the app that bails on `denied`.
+pub(crate) fn report_run(out: &RunOutput) -> anyhow::Result<()> {
+    report_run_using(out, print_findings)
+}
+
+fn report_run_using<F: FnOnce(&RunOutput)>(out: &RunOutput, printer: F) -> anyhow::Result<()> {
+    printer(out);
+    if let Some(code) = &out.denied {
+        anyhow::bail!("{code}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum ModeEvent {
+    Complete(String),
+    Report(String),
+    Discarded(String),
+}
+
 async fn run_mode(base: &Path, cfg: RunConfig, mcp: bool, mode: Mode) -> anyhow::Result<RunOutput> {
     subscription_preflight(&cfg).await;
+    run_mode_with(
+        move || spawn_engagement(base, cfg, mcp, mode),
+        ask_yes_no,
+        |ev| match ev {
+            ModeEvent::Complete(summary) => println!("  ✓ COMPLETE — {summary}"),
+            ModeEvent::Report(url) => println!("  \x1b[36mreport: {url}\x1b[0m"),
+            ModeEvent::Discarded(path) => println!("  🗑  discarded run {path}"),
+        },
+    )
+    .await
+}
+
+pub(crate) enum RunCompletion {
+    Output(RunOutput),
+    Interrupted,
+}
+
+pub(crate) fn classify_join(r: Result<RunOutput, tokio::task::JoinError>) -> RunCompletion {
+    match r {
+        Ok(out) => RunCompletion::Output(out),
+        Err(_) => RunCompletion::Interrupted,
+    }
+}
+
+pub(crate) async fn abort_and_classify(task: tokio::task::JoinHandle<RunOutput>) -> RunCompletion {
+    task.abort();
+    classify_join(task.await)
+}
+
+async fn run_mode_with<F, P, E>(
+    spawn: F,
+    prompt: P,
+    mut on_event: E,
+) -> anyhow::Result<RunOutput>
+where
+    F: FnOnce() -> Spawned,
+    P: FnOnce(&str) -> bool,
+    E: FnMut(ModeEvent),
+{
     // Keep the pause/resume handles: a one-shot run that parks on quota/auth
     // exhaustion must still be resumable. Without reading stdin here the pool's
     // "type /continue" notice would be a dead end — nothing would accept it, and
     // the process would hang forever on the parked task.
-    let Spawned { mut task, mut rx, cancel, paused, resume, fallback, workdir, .. } =
-        spawn_engagement(base, cfg, mcp, mode);
+    let Spawned { mut task, mut rx, cancel, paused, resume, fallback, workdir, .. } = spawn();
     let printer = tokio::spawn(async move {
         while let Some(line) = rx.recv().await { render_line(&line); }
     });
@@ -2343,10 +2424,10 @@ async fn run_mode(base: &Path, cfg: RunConfig, mcp: bool, mode: Mode) -> anyhow:
         resume.notify_waiters();
     };
 
-    let mut cancelled = false;
-    let out: RunOutput = loop {
+    let mut cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let completion: RunCompletion = loop {
         tokio::select! {
-            r = &mut task => break r.unwrap_or_default(),
+            r = &mut task => break classify_join(r),
             _ = tokio::signal::ctrl_c() => {
                 cancelled = true;
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2354,8 +2435,15 @@ async fn run_mode(base: &Path, cfg: RunConfig, mcp: bool, mode: Mode) -> anyhow:
                 resume.notify_waiters();
                 println!("\n  \x1b[33m⏸  stopping — finishing in-flight work… (Ctrl-C again to abort now)\x1b[0m");
                 break tokio::select! {
-                    r = &mut task => r.unwrap_or_default(),
-                    _ = tokio::signal::ctrl_c() => { task.abort(); println!("  \x1b[31m✗ aborted.\x1b[0m"); RunOutput::default() }
+                    r = &mut task => classify_join(r),
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("  \x1b[31m✗ aborting…\x1b[0m");
+                        let completion = abort_and_classify(task).await;
+                        if matches!(completion, RunCompletion::Interrupted) {
+                            println!("  \x1b[31m✗ aborted before producing a result.\x1b[0m");
+                        }
+                        completion
+                    }
                 };
             }
             line = async { match stdin_lines.as_mut() { Some(l) => l.next_line().await, None => Ok(None) } }, if stdin_lines.is_some() => {
@@ -2385,20 +2473,35 @@ async fn run_mode(base: &Path, cfg: RunConfig, mcp: bool, mode: Mode) -> anyhow:
     };
     let _ = printer.await;
 
+    let out = match completion {
+        RunCompletion::Output(out) => out,
+        RunCompletion::Interrupted => {
+            let _ = write_status_checked(&workdir, "interrupted", "");
+            return Err(anyhow::anyhow!("run interrupted before producing a result"));
+        }
+    };
+
+    // A denied run is checked before the cancelled/Discard branch: denial wins
+    // over Discard, writes denied + reason, and never removes the workdir.
+    if out.denied.is_some() {
+        let out = finalize_run(out, &workdir);
+        return Ok(out);
+    }
+
     // On a graceful stop, ask whether to keep (generate report) or discard.
     if cancelled {
-        let keep = ask_yes_no("Generate a report from partial results? [Y/n]");
+        let keep = prompt("Generate a report from partial results? [Y/n]");
         if !keep {
             std::fs::remove_dir_all(&workdir).ok();
             write_status(&workdir, "discarded", "");
-            println!("  🗑  discarded run {}", workdir.display());
+            on_event(ModeEvent::Discarded(workdir.display().to_string()));
             return Ok(out);
         }
     }
 
     let out = finalize_run(out, &workdir);
-    println!("  ✓ COMPLETE — {}", findings_summary(&out.findings));
-    println!("  \x1b[36mreport: {}\x1b[0m", report_url(&workdir));
+    on_event(ModeEvent::Complete(findings_summary(&out.findings)));
+    on_event(ModeEvent::Report(report_url(&workdir)));
     Ok(out)
 }
 
@@ -2434,37 +2537,44 @@ pub(crate) fn findings_summary(findings: &[harness::types::Finding]) -> String {
 }
 
 pub(crate) fn print_findings(out: &RunOutput) {
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    print_findings_to(out, &mut stdout, &mut stderr);
+}
+
+pub(crate) fn print_findings_to<W: std::io::Write, E: std::io::Write>(
+    out: &RunOutput,
+    stdout: &mut W,
+    stderr: &mut E,
+) {
     if let Some(code) = &out.denied {
-        eprintln!("\n\x1b[1;31m⛔ RUN REFUSED\x1b[0m — {code}");
-        eprintln!("  The target was not authorized. Nothing was tested. See audit.jsonl.");
+        let _ = writeln!(stderr, "\n\x1b[1;31m⛔ RUN REFUSED\x1b[0m — {code}");
+        let _ = writeln!(stderr, "  The target was not authorized. Nothing was tested. See audit.jsonl.");
         return;
     }
-    println!("\n=== {} ===", findings_summary(&out.findings));
+    let _ = writeln!(stdout, "\n=== {} ===", findings_summary(&out.findings));
     if !out.findings.is_empty() {
         let mut by = std::collections::BTreeMap::new();
         for f in &out.findings { *by.entry(f.severity.as_str()).or_insert(0) += 1; }
         let chips: Vec<String> = by.iter().map(|(k, v)| format!("{k}:{v}")).collect();
-        println!("  severity: {}", chips.join("  "));
-        println!("\n  \x1b[1mAttack path / kill chain\x1b[0m");
-        print!("{}", harness::attack_graph::ascii_killchain(&out.findings));
-        // The chained view: what each step handed the next one, across every
-        // plane the run touched. Printed only when something actually chained.
+        let _ = writeln!(stdout, "  severity: {}", chips.join("  "));
+        let _ = writeln!(stdout, "\n  \x1b[1mAttack path / kill chain\x1b[0m");
+        let _ = write!(stdout, "{}", harness::attack_graph::ascii_killchain(&out.findings));
         let paths = harness::attack_path::build("", &out.findings, &[]);
         if paths.paths(1).iter().any(|p| p.steps >= 2) {
-            println!("\n  \x1b[1mChained attack paths\x1b[0m  ({})", harness::attack_path::summary(&paths));
-            print!("{}", paths.ascii(3));
+            let _ = writeln!(stdout, "\n  \x1b[1mChained attack paths\x1b[0m  ({})", harness::attack_path::summary(&paths));
+            let _ = write!(stdout, "{}", paths.ascii(3));
         }
     }
     let toks = token_summary();
     if !toks.is_empty() {
-        println!("\n  {toks}");
+        let _ = writeln!(stdout, "\n  {toks}");
     }
     if !out.artifacts.is_empty() {
-        println!("  artifacts: {}", out.artifacts.join(", "));
-        println!("  (full attack graph rendered in report.html)");
+        let _ = writeln!(stdout, "  artifacts: {}", out.artifacts.join(", "));
+        let _ = writeln!(stdout, "  (full attack graph rendered in report.html)");
     }
 }
-
 /// Parse repeated `--only` values into a clean agent allowlist. Accepts repeats
 /// and comma/semicolon-separated lists (`--only sqli,xss` == `--only sqli --only xss`).
 /// Apply the engagement's authorization to a config: extra scope, the signed
@@ -3274,7 +3384,7 @@ async fn handle_sandbox(cmd: SandboxCmd) -> anyhow::Result<()> {
         }
         SandboxCmd::Down => {
             let sb = mk(None, None)?;
-            sb.teardown().await;
+            sb.teardown().await.map_err(|e| anyhow::anyhow!(e))?;
             println!("  container removed");
         }
     }
@@ -3663,6 +3773,27 @@ async fn gate_pr(
     tripped
 }
 
+pub(crate) type TailFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+
+/// Successful-arm tail after `report_run(&out)?`: run optional post-run
+/// integrations, then evaluate the optional PR gate.
+async fn cli_tail<'a>(
+    integrate: TailFut<'a, ()>,
+    gate: Option<(&str, TailFut<'a, bool>)>,
+) -> anyhow::Result<()> {
+    integrate.await;
+    if let Some((thresh, gate)) = gate {
+        let blocked = gate.await;
+        if blocked {
+            eprintln!("  \x1b[1;31m⛔ PR gate: confirmed finding ≥ {thresh} — blocking (exit 2)\x1b[0m");
+            std::process::exit(2);
+        } else {
+            println!("  \x1b[1;32m✓ PR gate: nothing ≥ {thresh} — clear\x1b[0m");
+        }
+    }
+    Ok(())
+}
+
 async fn post_integrations(
     ig: &harness::integrations::Integrations,
     target: &str,
@@ -3904,13 +4035,17 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
 }
 
 fn write_status(workdir: &Path, state: &str, extra: &str) {
+    let _ = write_status_checked(workdir, state, extra);
+}
+
+pub(crate) fn write_status_checked(workdir: &Path, state: &str, extra: &str) -> std::io::Result<()> {
     let p = workdir.join("status.json");
     // Built under the key-rotation persist lock so `key_rotations` (the
     // authoritative counter) is embedded exactly and never wiped by this write.
-    let _ = harness::keyrotation::write_json_with_count(&p, |key_rotations| {
+    harness::keyrotation::write_json_with_count(&p, |key_rotations| {
         format!("{{\"state\":\"{state}\",\"ts\":{},\"key_rotations\":{key_rotations}{}}}", now_ts(),
             if extra.is_empty() { String::new() } else { format!(",{extra}") })
             .into_bytes()
-    });
+    })
 }
 

@@ -4,6 +4,8 @@
 //! DoS potential, debug mode, and common GraphQL misconfigurations.
 //! Read-only, non-destructive.
 
+use crate::drop_log::{DropLog, DropReason};
+use crate::host_url_value_policy::{reject, safe_url};
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
@@ -58,54 +60,72 @@ const SENSITIVE_NAMES: &[&str] = &[
 // Command builders
 // ---------------------------------------------------------------------------
 
-pub fn introspection_command(url: &str) -> String {
+fn post_args(url: &str, query: &str, headers: &[&str], drops: &DropLog) -> Option<(&'static str, Vec<String>)> {
+    if !safe_url(url) {
+        reject(drops, DropReason::UnsafeUrl);
+        return None;
+    }
+    let mut args = vec!["-s".to_string(), "-X".to_string(), "POST".to_string()];
+    for h in headers {
+        args.push("-H".to_string());
+        args.push((*h).to_string());
+    }
+    args.push("-d".to_string());
+    args.push(query.to_string());
+    args.push(url.to_string());
+    Some(("curl", args))
+}
+
+pub fn introspection_command(url: &str, drops: &DropLog) -> Option<(&'static str, Vec<String>)> {
     let query = r#"{"query":"{ __schema { types { name fields { name } } } }"}"#;
-    format!(
-        "curl -s -X POST -H 'Content-Type: application/json' -d '{}' '{}'",
-        query, url
-    )
+    post_args(url, query, &["Content-Type: application/json"], drops)
 }
 
-pub fn introspection_full_command(url: &str) -> String {
+pub fn introspection_full_command(url: &str, drops: &DropLog) -> Option<(&'static str, Vec<String>)> {
     let query = r#"{"query":"{ __schema { queryType { name } mutationType { name } subscriptionType { name } types { kind name description fields(includeDeprecated: true) { name description args { name type { name kind ofType { name kind } } } type { name kind ofType { name kind } } isDeprecated deprecationReason } inputFields { name type { name kind ofType { name kind } } } enumValues { name } possibleTypes { name } } directives { name description locations args { name type { name kind ofType { name kind } } } } } }"}"#;
-    format!(
-        "curl -s -X POST -H 'Content-Type: application/json' -d '{}' '{}'",
-        query, url
-    )
+    post_args(url, query, &["Content-Type: application/json"], drops)
 }
 
-pub fn field_suggestion_command(url: &str, type_name: &str) -> String {
-    let query = format!(
-        r#"{{"query":"{{ {}__typo_field }}"}}"#,
-        type_name
-    );
-    format!(
-        "curl -s -X POST -H 'Content-Type: application/json' -d '{}' '{}'",
-        query, url
-    )
+pub fn field_suggestion_command(
+    url: &str,
+    type_name: &str,
+    drops: &DropLog,
+) -> Option<(&'static str, Vec<String>)> {
+    if type_name.is_empty()
+        || type_name.len() > 64
+        || !type_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        reject(drops, DropReason::UnsafeValue);
+        return None;
+    }
+    let query = format!(r#"{{"query":"{{ {}__typo_field }}"}}"#, type_name);
+    post_args(url, &query, &["Content-Type: application/json"], drops)
 }
 
-pub fn batch_test_command(url: &str) -> String {
-    format!(
-        r#"curl -s -X POST -H 'Content-Type: application/json' -d '[{{"query":"{{__typename}}"}},{{"query":"{{__typename}}"}}]' '{}'"#,
-        url
-    )
+pub fn batch_test_command(url: &str, drops: &DropLog) -> Option<(&'static str, Vec<String>)> {
+    let query = r#"[{"query":"{__typename}"},{"query":"{__typename}"}]"#;
+    post_args(url, query, &["Content-Type: application/json"], drops)
 }
 
-pub fn debug_mode_command(url: &str) -> String {
+pub fn debug_mode_command(url: &str, drops: &DropLog) -> Option<(&'static str, Vec<String>)> {
     let query = r#"{"query":"{ __INVALID_QUERY_FOR_DEBUG_CHECK }"}"#;
-    format!(
-        "curl -s -X POST -H 'Content-Type: application/json' -H 'X-Debug: 1' -H 'X-Request-Type: debug' -d '{}' '{}'",
-        query, url
+    post_args(
+        url,
+        query,
+        &[
+            "Content-Type: application/json",
+            "X-Debug: 1",
+            "X-Request-Type: debug",
+        ],
+        drops,
     )
 }
 
-pub fn mutation_list_command(url: &str) -> String {
+pub fn mutation_list_command(url: &str, drops: &DropLog) -> Option<(&'static str, Vec<String>)> {
     let query = r#"{"query":"{ __schema { mutationType { fields { name description args { name type { name kind } } } } } }"}"#;
-    format!(
-        "curl -s -X POST -H 'Content-Type: application/json' -d '{}' '{}'",
-        query, url
-    )
+    post_args(url, query, &["Content-Type: application/json"], drops)
 }
 
 // ---------------------------------------------------------------------------
@@ -219,9 +239,14 @@ pub fn find_mutations(schema: &GraphqlSchema) -> Vec<String> {
 // Main probe
 // ---------------------------------------------------------------------------
 
-pub async fn probe_graphql<F, Fut>(urls: &[String], _timeout_secs: u64, runner: F) -> GraphqlFacts
+pub async fn probe_graphql<F, Fut>(
+    urls: &[String],
+    _timeout_secs: u64,
+    drops: &DropLog,
+    runner: F,
+) -> GraphqlFacts
 where
-    F: Fn(String) -> Fut,
+    F: Fn((String, Vec<String>)) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
     let mut facts = GraphqlFacts::default();
@@ -234,8 +259,13 @@ where
         };
 
         // 1. Try introspection
-        let intro_cmd = introspection_command(url);
-        if let Some(resp) = runner(intro_cmd).await {
+        let intro_cmd = introspection_command(url, drops)
+            .map(|(p, a)| runner((p.to_string(), a)));
+        let intro_out = match intro_cmd {
+            Some(fut) => fut.await,
+            None => None,
+        };
+        if let Some(resp) = intro_out {
             if let Some(schema) = parse_introspection(&resp) {
                 endpoint.introspection_enabled = true;
                 let type_count = schema.types.len();
@@ -271,8 +301,13 @@ where
 
         // 2. If introspection disabled, try field suggestion abuse
         if !endpoint.introspection_enabled {
-            let suggest_cmd = field_suggestion_command(url, "Query");
-            if let Some(resp) = runner(suggest_cmd).await {
+            let suggest_cmd = field_suggestion_command(url, "Query", drops)
+                .map(|(p, a)| runner((p.to_string(), a)));
+            let suggest_out = match suggest_cmd {
+                Some(fut) => fut.await,
+                None => None,
+            };
+            if let Some(resp) = suggest_out {
                 let suggestions = parse_field_suggestions(&resp);
                 if !suggestions.is_empty() {
                     endpoint.field_suggestions = suggestions.clone();
@@ -290,8 +325,13 @@ where
         }
 
         // 3. Test batch query support
-        let batch_cmd = batch_test_command(url);
-        if let Some(resp) = runner(batch_cmd).await {
+        let batch_cmd = batch_test_command(url, drops)
+            .map(|(p, a)| runner((p.to_string(), a)));
+        let batch_out = match batch_cmd {
+            Some(fut) => fut.await,
+            None => None,
+        };
+        if let Some(resp) = batch_out {
             if let Ok(val) = serde_json::from_str::<Value>(&resp) {
                 if val.is_array() {
                     endpoint.batch_enabled = true;
@@ -305,8 +345,13 @@ where
         }
 
         // 4. Check for debug mode / verbose errors
-        let debug_cmd = debug_mode_command(url);
-        if let Some(resp) = runner(debug_cmd).await {
+        let debug_cmd = debug_mode_command(url, drops)
+            .map(|(p, a)| runner((p.to_string(), a)));
+        let debug_out = match debug_cmd {
+            Some(fut) => fut.await,
+            None => None,
+        };
+        if let Some(resp) = debug_out {
             if let Ok(val) = serde_json::from_str::<Value>(&resp) {
                 let has_debug = if let Some(errors) = val.get("errors").and_then(|e| e.as_array()) {
                     errors.iter().any(|e| {
@@ -468,28 +513,54 @@ mod tests {
         assert!(!detect_graphql_endpoint(""));
     }
 
+    fn drops() -> DropLog {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        DropLog::new(tx)
+    }
+
+    fn flat((p, a): (&str, Vec<String>)) -> String {
+        format!("{p} {}", a.join(" "))
+    }
+
     #[test]
     fn introspection_command_builds_correct_curl() {
-        let cmd = introspection_command("http://target/graphql");
-        assert!(cmd.contains("curl"));
-        assert!(cmd.contains("-X POST"));
-        assert!(cmd.contains("__schema"));
-        assert!(cmd.contains("http://target/graphql"));
+        let d = drops();
+        let (p, a) = introspection_command("http://target/graphql", &d).unwrap();
+        assert_eq!(p, "curl");
+        assert_eq!(&a[..3], &["-s", "-X", "POST"]);
+        assert_eq!(a[4], "Content-Type: application/json");
+        assert!(a[6].contains("__schema"));
+        assert_eq!(a[7], "http://target/graphql");
     }
 
     #[test]
     fn batch_test_command_sends_array() {
-        let cmd = batch_test_command("http://target/graphql");
-        assert!(cmd.contains("[{"));
-        assert!(cmd.contains("__typename"));
+        let d = drops();
+        let (p, a) = batch_test_command("http://target/graphql", &d).unwrap();
+        assert_eq!(p, "curl");
+        let query = &a[6];
+        assert!(query.starts_with("[{"));
+        assert!(query.contains("__typename"));
+    }
+
+    #[test]
+    fn graphql_urls_are_validated_and_query_stays_one_arg() {
+        let d = drops();
+        assert!(introspection_command("http://t/graphql'; id #", &d).is_none());
+        assert!(field_suggestion_command("http://t/graphql", "Query;id", &d).is_none());
+        let (_, a) = field_suggestion_command("http://t/graphql", "Query", &d).unwrap();
+        assert_eq!(a[6], r#"{"query":"{ Query__typo_field }"}"#);
+        assert_eq!(d.count(), 2);
     }
 
     #[tokio::test]
     async fn probe_graphql_introspection_enabled_produces_loot() {
+        let d = drops();
         let intro_resp = sample_introspection_response();
-        let runner = |cmd: String| {
+        let runner = |(p, a): (String, Vec<String>)| {
             let intro_resp = intro_resp.clone();
             async move {
+                let cmd = format!("{p} {}", a.join(" "));
                 if cmd.contains("__schema") && !cmd.contains("mutationType { fields") {
                     Some(intro_resp)
                 } else if cmd.contains("[{") {
@@ -504,7 +575,7 @@ mod tests {
         };
 
         let urls = vec!["http://target/graphql".to_string()];
-        let facts = probe_graphql(&urls, 30, runner).await;
+        let facts = probe_graphql(&urls, 30, &d, runner).await;
         assert!(!facts.loot.is_empty());
         assert!(facts.loot.iter().any(|l| l.contains("graphql:introspection")));
         assert!(facts.loot.iter().any(|l| l.contains("graphql:sensitive-fields")));
@@ -514,7 +585,9 @@ mod tests {
 
     #[tokio::test]
     async fn probe_graphql_batch_enabled_produces_loot() {
-        let runner = |cmd: String| async move {
+        let d = drops();
+        let runner = |(p, a): (String, Vec<String>)| async move {
+            let cmd = format!("{p} {}", a.join(" "));
             if cmd.contains("__schema") {
                 // introspection disabled
                 Some(r#"{"errors":[{"message":"introspection is disabled"}]}"#.to_string())
@@ -531,14 +604,16 @@ mod tests {
         };
 
         let urls = vec!["http://target/graphql".to_string()];
-        let facts = probe_graphql(&urls, 30, runner).await;
+        let facts = probe_graphql(&urls, 30, &d, runner).await;
         assert!(facts.loot.iter().any(|l| l.contains("graphql:batch-enabled")));
         assert!(facts.endpoints[0].batch_enabled);
     }
 
     #[tokio::test]
     async fn probe_graphql_no_introspection_tries_suggestions() {
-        let runner = |cmd: String| async move {
+        let d = drops();
+        let runner = |(p, a): (String, Vec<String>)| async move {
+            let cmd = format!("{p} {}", a.join(" "));
             if cmd.contains("__schema") {
                 Some(r#"{"errors":[{"message":"introspection is disabled"}]}"#.to_string())
             } else if cmd.contains("__typo_field") {
@@ -553,7 +628,7 @@ mod tests {
         };
 
         let urls = vec!["http://target/graphql".to_string()];
-        let facts = probe_graphql(&urls, 30, runner).await;
+        let facts = probe_graphql(&urls, 30, &d, runner).await;
         assert!(!facts.endpoints[0].introspection_enabled);
         assert!(facts.loot.iter().any(|l| l.contains("graphql:field-suggestions")));
         assert!(!facts.endpoints[0].field_suggestions.is_empty());
@@ -569,13 +644,15 @@ mod tests {
 
     #[test]
     fn field_suggestion_command_includes_type_name() {
-        let cmd = field_suggestion_command("http://target/graphql", "Query");
+        let d = drops();
+        let cmd = flat(field_suggestion_command("http://target/graphql", "Query", &d).unwrap());
         assert!(cmd.contains("Query__typo_field"));
     }
 
     #[test]
     fn debug_mode_command_includes_debug_headers() {
-        let cmd = debug_mode_command("http://target/graphql");
+        let d = drops();
+        let cmd = flat(debug_mode_command("http://target/graphql", &d).unwrap());
         assert!(cmd.contains("X-Debug"));
     }
 }
