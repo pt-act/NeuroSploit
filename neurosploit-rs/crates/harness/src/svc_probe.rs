@@ -52,9 +52,32 @@ pub fn parse_nmap(out: &str) -> Vec<PortFact> {
 
 /// Run `nmap -sV` against `host` and return the parsed ports plus the raw
 /// output (kept so the agent can see anything the parser missed).
-pub async fn nmap_version_scan(cfg: &RunConfig, host: &str, timeout_secs: u64) -> (Vec<PortFact>, String) {
+pub async fn nmap_version_scan(
+    cfg: &RunConfig,
+    host: &str,
+    timeout_secs: u64,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (Vec<PortFact>, String) {
+    let cfg = cfg.clone();
+    nmap_version_scan_with(host, timeout_secs, cancel, move |tool, cmd, secs| {
+        let cfg = cfg.clone();
+        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
+    }).await
+}
+
+async fn nmap_version_scan_with<F, Fut>(
+    host: &str,
+    timeout_secs: u64,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    runner: F,
+) -> (Vec<PortFact>, String)
+where
+    F: Fn(String, String, u64) -> Fut + Clone,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return (Vec::new(), String::new()); }
     let cmd = format!("nmap -sV -Pn -T4 --top-ports 1000 {} 2>&1", sq(host));
-    match crate::pipeline::recon_tool_timed(cfg, "nmap", &cmd, timeout_secs).await {
+    match runner("nmap".to_string(), cmd, timeout_secs).await {
         Some(out) => {
             let facts = parse_nmap(&out);
             (facts, out)
@@ -95,39 +118,73 @@ fn enrich_command(host: &str, port: u16, service: &str) -> Option<String> {
 }
 
 /// Local exploit-db lookup for `service version`. Never reaches the network —
-/// `searchsploit` is a local flat-file mirror, so this is a lookup, not a scan.
-async fn searchsploit(cfg: &RunConfig, service: &str, version: &str) -> Option<String> {
+async fn searchsploit_with<F, Fut>(
+    service: &str,
+    version: &str,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    runner: F,
+) -> Option<String>
+where
+    F: Fn(String, String, u64) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
     let query = format!("{service} {version}").trim().to_string();
     if query.is_empty() || query.eq_ignore_ascii_case("unknown") {
         return None;
     }
     let cmd = format!("searchsploit {} 2>&1 | head -20", sq(&query));
-    crate::pipeline::recon_tool_timed(cfg, "searchsploit", &cmd, 30).await
+    runner("searchsploit".to_string(), cmd, 30).await
         .filter(|o| !o.to_ascii_lowercase().contains("exploits: no results"))
 }
+
 
 /// Run the version scan, enrich every open port, and look each one up for
 /// candidate CVEs/exploits. Returns the combined FACTS block to append to
 /// recon (empty if nmap itself produced nothing).
-pub async fn scan_enrich_and_lookup(cfg: &RunConfig, host: &str, tx: &tokio::sync::mpsc::Sender<String>) -> String {
+pub async fn scan_enrich_and_lookup(
+    cfg: &RunConfig,
+    host: &str,
+    tx: &tokio::sync::mpsc::Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> String {
+    let cfg = cfg.clone();
+    scan_enrich_and_lookup_with(host, tx, cancel, move |tool, cmd, secs| {
+        let cfg = cfg.clone();
+        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
+    }).await
+}
+
+async fn scan_enrich_and_lookup_with<F, Fut>(
+    host: &str,
+    tx: &tokio::sync::mpsc::Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    runner: F,
+) -> String
+where
+    F: Fn(String, String, u64) -> Fut + Clone,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
     let _ = tx.send(format!("🔎 service scan: nmap -sV against {host}")).await;
-    let (facts, raw) = nmap_version_scan(cfg, host, 180).await;
+    let (facts, raw) = nmap_version_scan_with(host, 180, cancel, runner.clone()).await;
     if facts.is_empty() {
         return if raw.is_empty() { String::new() } else { format!("\n\nSERVICE SCAN (nmap -sV {host}):\n{}\n", raw.chars().take(3000).collect::<String>()) };
     }
     let _ = tx.send(format!("🔎 service scan: {} open port(s) with a version banner — enriching + CVE lookup", facts.len())).await;
     let mut block = format!("\n\nSERVICE SCAN + CVE LOOKUP for {host} (deterministic — found a port, validated the version, checked for known exploits; CONFIRM before reporting):\n");
     for f in &facts {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
         block.push_str(&format!("\n--- {}/{} {} {}\n", f.port, f.proto, f.service, f.version));
         if let Some(cmd) = enrich_command(host, f.port, &f.service) {
-            if let Some(out) = crate::pipeline::recon_tool_timed(cfg, "sh", &cmd, 20).await {
+            if let Some(out) = runner("sh".to_string(), cmd, 20).await {
                 let clipped: String = out.chars().take(1500).collect();
                 if !clipped.trim().is_empty() {
                     block.push_str(&format!("enrichment:\n{}\n", clipped.trim_end()));
                 }
             }
         }
-        if let Some(hits) = searchsploit(cfg, &f.service, &f.version).await {
+        if let Some(hits) = searchsploit_with(&f.service, &f.version, cancel, runner.clone()).await {
             block.push_str(&format!("searchsploit candidates (VERIFY each applies — a version-string match is not proof):\n{}\n", hits.chars().take(1500).collect::<String>()));
         }
     }
@@ -177,5 +234,41 @@ PORT     STATE SERVICE     VERSION\n\
     #[test]
     fn an_unmapped_service_has_no_enrichment() {
         assert!(enrich_command("h", 54321, "totally-custom-proto").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_svc_probe_stops_further_tool_spawns() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let pre = std::sync::Arc::new(AtomicBool::new(true));
+        let pre_spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = pre_spawns.clone();
+        let out = scan_enrich_and_lookup_with("10.0.0.5", &tx, &pre, move |_t, _c, _s| {
+            let s = s.clone();
+            async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
+        }).await;
+        assert!(out.is_empty());
+        assert_eq!(pre_spawns.load(Ordering::SeqCst), 0, "pre-set cancel spawns nothing");
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = spawns.clone();
+        let c = cancel.clone();
+        let started = std::time::Instant::now();
+        let out = scan_enrich_and_lookup_with("10.0.0.5", &tx, &cancel, move |tool, _cmd, _secs| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                if tool == "nmap" {
+                    c.store(true, Ordering::SeqCst);
+                    return Some("22/tcp open ssh OpenSSH 8.2\n".to_string());
+                }
+                Some("hit".to_string())
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "no enrichment spawn after flag observed");
+        assert!(out.contains("SERVICE SCAN") || out.contains("22/tcp") || out.is_empty());
     }
 }

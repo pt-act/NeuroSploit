@@ -107,7 +107,36 @@ pub async fn deep_native_pass(
     cfg: &crate::types::RunConfig,
     binary_path: &str,
     work_dir: &std::path::Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
 ) -> (String, usize, Vec<String>) {
+    let cfg = cfg.clone();
+    deep_native_pass_with(
+        binary_path,
+        work_dir,
+        cancel,
+        drops,
+        Vec::new(),
+        move |tool, cmd, secs| {
+            let cfg = cfg.clone();
+            async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
+        },
+    ).await
+}
+
+async fn deep_native_pass_with<F, Fut>(
+    binary_path: &str,
+    work_dir: &std::path::Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+    extra_steps: Vec<(&'static str, &'static str, String, u64)>,
+    runner: F,
+) -> (String, usize, Vec<String>)
+where
+    F: Fn(String, String, u64) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let _ = drops;
     let _ = std::fs::create_dir_all(work_dir);
     let mut block = String::new();
     let mut ran = 0usize;
@@ -140,8 +169,10 @@ pub async fn deep_native_pass(
                     900,
                 ));
             }
+            deep.extend(extra_steps);
             for (tool, what, cmd, secs) in deep {
-                match crate::pipeline::recon_tool_timed(cfg, tool, &cmd, secs).await {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                match runner(tool.to_string(), cmd, secs).await {
                     Some(out) => {
                         ran += 1;
                         let clipped: String = out.chars().take(12000).collect();
@@ -184,6 +215,51 @@ mod tests {
                 assert!(!line.starts_with(w), "r2 script has a write command: {line}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_deep_native_pass_stops_further_analysis_steps() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let d = std::env::temp_dir().join(format!("ns-re-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(dtx);
+        let steps = || vec![
+            ("sh", "second analysis step", "echo second".to_string(), 10u64),
+            ("sh", "third analysis step", "echo third".to_string(), 10u64),
+        ];
+
+        let pre = std::sync::Arc::new(AtomicBool::new(true));
+        let pre_spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = pre_spawns.clone();
+        let (block, ran, _) = deep_native_pass_with("bin", &d, &pre, &drops, steps(), move |_t, _c, _secs| {
+            let s = s.clone();
+            async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
+        }).await;
+        assert_eq!(pre_spawns.load(Ordering::SeqCst), 0);
+        assert_eq!(ran, 0);
+        assert!(!block.contains("second analysis step"));
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = spawns.clone();
+        let c = cancel.clone();
+        let started = std::time::Instant::now();
+        let (block, ran, _) = deep_native_pass_with("bin", &d, &cancel, &drops, steps(), move |_t, _c, _secs| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                c.store(true, Ordering::SeqCst);
+                Some("partial output".to_string())
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(ran, 1);
+        assert!(block.contains("partial output"));
+        assert!(!block.contains("second analysis step"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -507,6 +507,11 @@ pub async fn run_reactive(
     pool: &ModelPool,
     tx: Sender<String>,
 ) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return crate::pipeline::aborted_with(&cfg, Some(code)),
+    };
+    let cancel = pool.cancel_handle();
     let _ = tx.send("[reactive] starting event-driven engine".into()).await;
 
     // --- Setup workdir ---
@@ -592,18 +597,18 @@ pub async fn run_reactive(
             let _ = tx.send(format!("[reactive] {}", crate::probe::probe_summary(&p))).await;
             measured.push_str(&measured_block(&p));
         } else {
-            measured.push_str(&crate::svc_probe::scan_enrich_and_lookup(&cfg, &host, &tx).await);
+            measured.push_str(&crate::svc_probe::scan_enrich_and_lookup(&cfg, &host, &tx, &cancel).await);
         }
         // Same deterministic kernel/binary pass run_host does, when the
         // operator supplied authorized SSH/Windows credentials.
         if is_network || is_ad {
             if let Some(creds) = cfg.creds_path.as_deref().and_then(|p| crate::creds::Creds::load(Path::new(p))) {
                 if let Some(ssh) = &creds.ssh {
-                    measured.push_str(&crate::kernel_recon::linux_kernel_facts(&cfg, ssh, &tx).await);
+                    measured.push_str(&crate::kernel_recon::linux_kernel_facts(&cfg, ssh, &tx, &cancel).await);
                 }
                 if let Some(win) = &creds.win {
                     if let Some(wd) = cfg.workdir.as_deref() {
-                        measured.push_str(&crate::winbin_harvest::harvest_and_analyze(&cfg, win, Path::new(wd), &tx).await);
+                        measured.push_str(&crate::winbin_harvest::harvest_and_analyze(&cfg, win, Path::new(wd), &tx, &cancel, &drops).await);
                     }
                 }
             }
@@ -721,16 +726,26 @@ pub async fn run_reactive(
         let probe_timeout: u64 = 15;
 
         // Shell runner for deterministic probes (no LLM, just command execution)
-        let run_cmd = |cmd: String| {
+        let cancel_rc = cancel.clone();
+        let run_cmd = move |cmd: String| {
+            let cancel = cancel_rc.clone();
             async move {
-                let output = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&cmd)
-                    .output()
-                    .await
-                    .ok()?;
-                if output.status.success() || !output.stdout.is_empty() {
-                    Some(String::from_utf8_lossy(&output.stdout).to_string())
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                let mut c = tokio::process::Command::new("sh");
+                c.arg("-c").arg(&cmd)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut guard = crate::spawn_guard::spawn_guarded(&mut c).ok()?;
+                let child = guard.take_child()?;
+                let out = match tokio::time::timeout(
+                    std::time::Duration::from_secs(probe_timeout + 5),
+                    child.wait_with_output(),
+                ).await {
+                    Ok(Ok(o)) => { guard.disarm(); o }
+                    _ => return None,
+                };
+                if out.status.success() || !out.stdout.is_empty() {
+                    Some(String::from_utf8_lossy(&out.stdout).to_string())
                 } else {
                     None
                 }
@@ -827,7 +842,7 @@ pub async fn run_reactive(
     let live_sessions: Arc<Mutex<LiveSessions>> = Arc::new(Mutex::new(LiveSessions::default()));
     {
         let loot = ladder_loot(&graph, &probe_loot);
-        let new_facts = ladder_step(&cfg, &live_sessions, &loot, &tx).await;
+        let new_facts = ladder_step(&cfg, &live_sessions, &loot, &tx, &cancel, &drops).await;
         if !new_facts.is_empty() {
             let goal = graph
                 .exploration
@@ -951,6 +966,8 @@ pub async fn run_reactive(
     let live_for_exec = live_sessions.clone();
     let directives_for_exec = directives.clone();
     let budget_for_exec = tool_budget.clone();
+    let cancel_for_exec = cancel.clone();
+    let drops_for_exec = drops.clone();
     let probe_context: Arc<String> = Arc::new(if probe_loot.is_empty() {
         String::new()
     } else {
@@ -971,6 +988,8 @@ pub async fn run_reactive(
         let tool_budget = budget_for_exec.clone();
         let live = live_for_exec.clone();
         let directives = directives_for_exec.clone();
+        let cancel = cancel_for_exec.clone();
+        let drops = drops_for_exec.clone();
 
         async move {
             let _ = tx.send(format!("[reactive] worker: {:?} on {}", intent.action, intent.target)).await;
@@ -1294,7 +1313,7 @@ pub async fn run_reactive(
                 }
                 let _ = crate::economy::record(a).await;
             }
-            for f in ladder_step(&cfg, &live, &worker_loot, &tx).await {
+            for f in ladder_step(&cfg, &live, &worker_loot, &tx, &cancel, &drops).await {
                 if !facts.contains(&f) {
                     facts.push(f);
                 }
@@ -1306,6 +1325,7 @@ pub async fn run_reactive(
                 findings.len(), facts.len(), negatives.len()
             );
             let _ = tx.send(format!("[reactive] result: {summary}")).await;
+            crate::pipeline::emit_drop_summary(&drops, &tx).await;
 
             WorkOutcome { ok, summary, facts, negatives, findings }
         }.boxed()
@@ -1374,7 +1394,7 @@ pub async fn run_reactive(
     // and the gate's HTTP model has nothing to say about an SSH session.
     {
         let final_loot = ladder_loot(&final_graph, &probe_loot);
-        let _ = ladder_step(&cfg, &live_sessions, &final_loot, &tx).await;
+        let _ = ladder_step(&cfg, &live_sessions, &final_loot, &tx, &cancel, &drops).await;
     }
     findings.extend(live_sessions.lock().unwrap().findings.clone());
 
@@ -1495,13 +1515,35 @@ async fn ladder_step(
     book: &Arc<Mutex<LiveSessions>>,
     loot: &[String],
     tx: &Sender<String>,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
 ) -> Vec<String> {
+    let cfg_run = cfg.clone();
+    ladder_step_with(cfg, book, loot, tx, cancel, drops, move |tool, cmd, secs| {
+        let cfg = cfg_run.clone();
+        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
+    }).await
+}
+
+async fn ladder_step_with<F, Fut>(
+    cfg: &RunConfig,
+    book: &Arc<Mutex<LiveSessions>>,
+    loot: &[String],
+    tx: &Sender<String>,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+    runner: F,
+) -> Vec<String>
+where
+    F: Fn(String, String, u64) -> Fut + Clone,
+    Fut: std::future::Future<Output = Option<String>>,
+{
     // `--offline` means no packets. A credential probe is a connection.
-    if cfg.offline {
+    if cfg.offline || cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Vec::new();
     }
 
-    let creds = crate::credtest::parse_loot(loot);
+    let creds = crate::credtest::parse_loot(loot, drops);
     if creds.is_empty() {
         return Vec::new();
     }
@@ -1518,13 +1560,16 @@ async fn ladder_step(
     let mut verified_new: Vec<crate::credtest::ProbeResult> = Vec::new();
     let mut attempted_now = 0usize;
     for c in &creds {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
         let targets: Vec<String> = if c.host.is_empty() {
             hosts_hint.clone()
         } else {
             vec![c.host.clone()]
         };
         for h in targets.iter().take(5) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
             for svc in crate::credtest::services_for(c) {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                 let key = format!("{}|{}|{}|{}|{}", c.user, c.secret, h, svc, c.kind);
                 {
                     let mut b = book.lock().unwrap();
@@ -1534,8 +1579,15 @@ async fn ladder_step(
                 }
                 attempted_now += 1;
                 let secs = 15u64;
-                if let Some(r) = crate::credtest::probe(c, h, svc, secs, |cmd| async move {
-                    crate::pipeline::recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                let cancel_probe = cancel.clone();
+                let runner_probe = runner.clone();
+                if let Some(r) = crate::credtest::probe(c, h, svc, secs, |cmd| {
+                    let cancel_probe = cancel_probe.clone();
+                    let runner_probe = runner_probe.clone();
+                    async move {
+                        if cancel_probe.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                        runner_probe("sh".to_string(), cmd, secs + 5).await
+                    }
                 })
                 .await
                 {
@@ -1577,6 +1629,7 @@ async fn ladder_step(
     }
 
     for r in &verified_new {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
         let _ = tx
             .send(format!(
                 "[reactive] 🔑 VERIFIED: {}@{} via {} — reusing in subsequent workers",
@@ -1615,15 +1668,28 @@ async fn ladder_step(
                 continue;
             }
         }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
         let secs = 20u64;
+        let cancel_priv = cancel.clone();
+        let runner_priv = runner.clone();
         let facts = if r.service == "ssh" {
-            crate::privesc::linux_privesc(&r.credential, &r.host, secs, |cmd| async move {
-                crate::pipeline::recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+            crate::privesc::linux_privesc(&r.credential, &r.host, secs, |cmd| {
+                let cancel_priv = cancel_priv.clone();
+                let runner_priv = runner_priv.clone();
+                async move {
+                    if cancel_priv.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                    runner_priv("sh".to_string(), cmd, secs + 5).await
+                }
             })
             .await
         } else {
-            crate::privesc::windows_privesc(&r.credential, &r.host, secs, |cmd| async move {
-                crate::pipeline::recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+            crate::privesc::windows_privesc(&r.credential, &r.host, secs, |cmd| {
+                let cancel_priv = cancel_priv.clone();
+                let runner_priv = runner_priv.clone();
+                async move {
+                    if cancel_priv.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                    runner_priv("sh".to_string(), cmd, secs + 5).await
+                }
             })
             .await
         };
@@ -1686,9 +1752,12 @@ async fn credential_ladder(
     probe_loot: &[String],
     tx: &Sender<String>,
 ) -> Vec<crate::types::Finding> {
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+    let drops = crate::drop_log::DropLog::new(dtx);
     let book = Arc::new(Mutex::new(LiveSessions::default()));
     let loot = ladder_loot(graph, probe_loot);
-    let _ = ladder_step(cfg, &book, &loot, tx).await;
+    let _ = ladder_step(cfg, &book, &loot, tx, &cancel, &drops).await;
     let findings = book.lock().unwrap().findings.clone();
     findings
 }
@@ -1713,7 +1782,11 @@ mod credential_ladder_tests {
         let g = graph_with_fact("creds: deploy:Sup3rS3cret@10.0.0.5");
         let loot = ladder_loot(&g, &[]);
         assert!(
-            !crate::credtest::parse_loot(&loot).is_empty(),
+            {
+                let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+                let drops = crate::drop_log::DropLog::new(dtx);
+                !crate::credtest::parse_loot(&loot, &drops).is_empty()
+            },
             "a credential written as a worker fact must be parsed, got {loot:?}"
         );
     }
@@ -2179,5 +2252,92 @@ mod parse_is_total_tests {
             let line = format!("Negative: no {}— é", "b".repeat(pad));
             let _ = route(&line);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod sec004b_cancel_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn loot_creds() -> Vec<String> {
+        vec![
+            "cred:admin:S3cr3t!@10.0.0.5".to_string(),
+            "cred:root:Other1!@10.0.0.6".to_string(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn cancelling_reactive_credtest_stops_further_probe_spawns() {
+        let cfg = RunConfig::new("10.0.0.5");
+        let book = Arc::new(Mutex::new(LiveSessions::default()));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(dtx);
+
+        let pre = Arc::new(AtomicBool::new(true));
+        let pre_spawns = Arc::new(AtomicUsize::new(0));
+        let s = pre_spawns.clone();
+        let out = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &pre, &drops, move |_t, _c, _s| {
+            let s = s.clone();
+            async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
+        }).await;
+        assert!(out.is_empty());
+        assert_eq!(pre_spawns.load(Ordering::SeqCst), 0);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let s = spawns.clone();
+        let c = cancel.clone();
+        let started = std::time::Instant::now();
+        let _ = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &cancel, &drops, move |_t, _cmd, _s| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                c.store(true, Ordering::SeqCst);
+                Some("Permission denied".to_string())
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "no further credential probe spawn after cancel");
+    }
+
+    #[tokio::test]
+    async fn cancelling_reactive_privesc_stops_further_privesc_spawns() {
+        let cfg = RunConfig::new("10.0.0.5");
+        let book = Arc::new(Mutex::new(LiveSessions::default()));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(dtx);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cred_spawns = Arc::new(AtomicUsize::new(0));
+        let priv_spawns = Arc::new(AtomicUsize::new(0));
+        let cs = cred_spawns.clone();
+        let ps = priv_spawns.clone();
+        let c = cancel.clone();
+        let started = std::time::Instant::now();
+        let _ = ladder_step_with(&cfg, &book, &loot_creds(), &tx, &cancel, &drops, move |_t, cmd, _s| {
+            let cs = cs.clone();
+            let ps = ps.clone();
+            let c = c.clone();
+            async move {
+                if cmd.to_ascii_lowercase().contains("ns_auth_ok") {
+                    cs.fetch_add(1, Ordering::SeqCst);
+                    return Some("NS_AUTH_OK".to_string());
+                }
+                if cmd.contains("sudo -n -l") || cmd.contains("whoami /priv") {
+                    ps.fetch_add(1, Ordering::SeqCst);
+                    c.store(true, Ordering::SeqCst);
+                    return Some(String::new());
+                }
+                Some(String::new())
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(cred_spawns.load(Ordering::SeqCst) >= 2, "both sessions verified");
+        assert_eq!(priv_spawns.load(Ordering::SeqCst), 1, "no second privesc spawn after cancel");
     }
 }

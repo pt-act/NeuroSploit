@@ -21,10 +21,8 @@ fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// One non-interactive SSH command. `None` means the tool is missing, the
-/// connection failed, or the auth was rejected — callers treat that as "could
-/// not gather", never as a negative recon result.
-async fn ssh_run(cfg: &RunConfig, ssh: &Ssh, remote_cmd: &str, timeout_secs: u64) -> Option<String> {
+/// Build one non-interactive SSH command, or `None` when host/user is missing.
+fn ssh_command(ssh: &Ssh, remote_cmd: &str) -> Option<String> {
     let host = ssh.host.trim();
     if host.is_empty() || ssh.user.trim().is_empty() {
         return None;
@@ -32,15 +30,14 @@ async fn ssh_run(cfg: &RunConfig, ssh: &Ssh, remote_cmd: &str, timeout_secs: u64
     let port = if ssh.port.trim().is_empty() { "22".to_string() } else { ssh.port.clone() };
     let target = format!("{}@{}", sq(&ssh.user), sq(host));
     let base = format!("ssh -p {port} -o StrictHostKeyChecking=no -o BatchMode=no -o ConnectTimeout=10 {target}");
-    let cmd = if !ssh.key.trim().is_empty() {
+    Some(if !ssh.key.trim().is_empty() {
         format!("{base} -i {} {}", sq(&ssh.key), sq(remote_cmd))
     } else if !ssh.password.trim().is_empty() {
         format!("sshpass -p {} {base} {}", sq(&ssh.password), sq(remote_cmd))
     } else {
         // Key-based auth via agent, or passwordless — still worth trying once.
         format!("{base} {}", sq(remote_cmd))
-    };
-    crate::pipeline::recon_tool_timed(cfg, "ssh", &cmd, timeout_secs).await
+    })
 }
 
 /// Read-only recon commands, run as ONE ssh session (fewer connections, and the
@@ -63,9 +60,35 @@ echo '## running as'; id; hostname
 
 /// Gather kernel facts over SSH and format them as a recon block. Empty when
 /// the session could not be established or no `ssh` credential is configured.
-pub async fn linux_kernel_facts(cfg: &RunConfig, ssh: &Ssh, tx: &Sender<String>) -> String {
+pub async fn linux_kernel_facts(
+    cfg: &RunConfig,
+    ssh: &Ssh,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> String {
+    let cfg = cfg.clone();
+    linux_kernel_facts_with(ssh, tx, cancel, move |cmd, secs| {
+        let cfg = cfg.clone();
+        async move { crate::pipeline::recon_tool_timed(&cfg, "ssh", &cmd, secs).await }
+    }).await
+}
+
+async fn linux_kernel_facts_with<F, Fut>(
+    ssh: &Ssh,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    runner: F,
+) -> String
+where
+    F: Fn(String, u64) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
     let _ = tx.send(format!("🐧 kernel recon: connecting to {}@{} over SSH (read-only)…", ssh.user, ssh.host)).await;
-    let Some(out) = ssh_run(cfg, ssh, RECON_BUNDLE, 45).await else {
+    let Some(cmd) = ssh_command(ssh, RECON_BUNDLE) else {
+        return String::new();
+    };
+    let Some(out) = runner(cmd, 45).await else {
         let _ = tx.send("🐧 kernel recon: SSH session failed or `ssh`/`sshpass` not available — skipped".into()).await;
         return String::new();
     };
@@ -91,10 +114,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_kernel_recon_stops_further_ssh_steps() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let ssh = Ssh { host: "10.0.0.5".into(), port: "22".into(), user: "root".into(), ..Default::default() };
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let pre = std::sync::Arc::new(AtomicBool::new(true));
+        let pre_spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = pre_spawns.clone();
+        let out = linux_kernel_facts_with(&ssh, &tx, &pre, move |_c, _t| {
+            let s = s.clone();
+            async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
+        }).await;
+        assert!(out.is_empty());
+        assert_eq!(pre_spawns.load(Ordering::SeqCst), 0);
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = spawns.clone();
+        let c = cancel.clone();
+        let started = std::time::Instant::now();
+        let out = linux_kernel_facts_with(&ssh, &tx, &cancel, move |_c, _t| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                c.store(true, Ordering::SeqCst);
+                Some("Linux target 6.1.0".to_string())
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(out.contains("Linux target 6.1.0"));
+    }
+
+    #[tokio::test]
     async fn a_credential_with_no_host_or_user_gathers_nothing() {
         let ssh = Ssh { host: String::new(), user: "root".into(), ..Default::default() };
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        assert!(linux_kernel_facts(&cfg(), &ssh, &tx).await.is_empty());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(linux_kernel_facts(&cfg(), &ssh, &tx, &cancel).await.is_empty());
     }
 
     #[test]

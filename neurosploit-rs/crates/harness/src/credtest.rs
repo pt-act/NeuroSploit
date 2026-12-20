@@ -48,7 +48,7 @@ pub struct ProbeResult {
 /// Parse `user:secret@host` / `user:secret` / `cred:user:pass@host` loot lines.
 /// Silently skips anything that doesn't match; loot is free text and most of it
 /// is not a credential.
-pub fn parse_loot(loot: &[String]) -> Vec<Credential> {
+pub fn parse_loot(loot: &[String], drops: &crate::drop_log::DropLog) -> Vec<Credential> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in loot {
@@ -70,6 +70,8 @@ pub fn parse_loot(loot: &[String]) -> Vec<Credential> {
                 if seen.insert(key) {
                     out.push(Credential { user: String::new(), secret: val, host, kind: "token".into() });
                 }
+            } else {
+                drops.record(crate::drop_log::DropReason::UnsafeValue);
             }
             continue;
         }
@@ -90,10 +92,12 @@ pub fn parse_loot(loot: &[String]) -> Vec<Credential> {
         let user = user.trim().trim_start_matches("user=").to_string();
         let secret = secret.trim().to_string();
         if user.is_empty() || secret.is_empty() || user.len() > 128 || secret.len() > 256 {
+            drops.record(crate::drop_log::DropReason::UnsafeValue);
             continue;
         }
         // Reject anything that still looks like a template/placeholder.
         if secret.contains('<') || secret.contains('>') || secret == "pass" || secret == "password" {
+            drops.record(crate::drop_log::DropReason::UnsafeValue);
             continue;
         }
         let host = sanitize_host(&host);
@@ -308,7 +312,9 @@ mod tests {
             "host:10.0.0.9".to_string(),
             "user=bob:<password>".to_string(),
         ];
-        let creds = parse_loot(&loot);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(tx);
+        let creds = parse_loot(&loot, &drops);
         assert_eq!(creds.len(), 2);
         assert_eq!(creds[0], Credential { user: "admin".into(), secret: "S3cr3t!".into(), host: "10.0.0.5".into(), kind: "password".into() });
         assert_eq!(creds[1].user, "svc_sql");
@@ -318,12 +324,16 @@ mod tests {
     #[test]
     fn duplicate_loot_lines_are_deduped() {
         let loot = vec!["cred:a:b@h".to_string(), "cred:a:b@h".to_string()];
-        assert_eq!(parse_loot(&loot).len(), 1);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(tx);
+        assert_eq!(parse_loot(&loot, &drops).len(), 1);
     }
 
     #[test]
     fn a_hash_is_classified_for_pass_the_hash_services_only() {
-        let creds = parse_loot(&vec!["cred:admin:aad3b435b51404eeaad3b435b51404ee_hash@10.0.0.5".to_string()]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(tx);
+        let creds = parse_loot(&vec!["cred:admin:aad3b435b51404eeaad3b435b51404ee_hash@10.0.0.5".to_string()], &drops);
         assert_eq!(creds[0].kind, "hash");
         assert_eq!(services_for(&creds[0]), vec!["smb", "winrm"]);
     }

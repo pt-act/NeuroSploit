@@ -94,6 +94,17 @@ impl Ui {
         while self.feed.len() > 500 { self.feed.pop_front(); }
     }
 
+    fn apply_outcome(&mut self, out: &harness::RunOutput) {
+        self.done = true;
+        if let Some(code) = &out.denied {
+            self.phase = format!("⛔ refused — {code}");
+            if let Some((_, st)) = self.targets.get_mut(0) { *st = "⛔ refused".into(); }
+        } else {
+            self.phase = "✓ complete".into();
+            if let Some((_, st)) = self.targets.get_mut(0) { *st = "✅ done".into(); }
+        }
+    }
+
     fn note_target_from(&mut self, endpoint: &str) {
         let host = endpoint.replace("https://", "").replace("http://", "");
         let host = host.split('/').next().unwrap_or("").to_string();
@@ -146,7 +157,7 @@ pub async fn run(base: &Path, mut cfg: RunConfig, mcp: bool, mode: Mode) -> anyh
     let pool = ModelPool::with_auth(refs, cfg.concurrency, cfg.subscription, mcp_config);
     let cancel = pool.cancel_handle();
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(512);
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(512);
     let models = cfg.models.join(", ");
     let mode_s = match mode { Mode::White => "white-box", Mode::Grey => "greybox", Mode::Host => "host/infra", Mode::Ai => "ai/llm", Mode::Skills => "skills/n8n", Mode::Mobile => "mobile/binary", Mode::Container => "container-scan", Mode::Black => "black-box" };
     let target_s = cfg.target.clone();
@@ -155,10 +166,11 @@ pub async fn run(base: &Path, mut cfg: RunConfig, mcp: bool, mode: Mode) -> anyh
     // live engagement, so we never detach a running task. ----
     terminal::enable_raw_mode()?;
     execute!(stdout(), terminal::EnterAlternateScreen)?;
-    let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut ui = Ui::new(&target_s, &models, mode_s);
+    let term = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let mut io = CrosstermIo { term };
+    let ui = Ui::new(&target_s, &models, mode_s);
 
-    let mut task = tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let reactive_host = cfg.reactive
             && !cfg.profile.as_deref().is_some_and(|p| p.starts_with("cloud"));
         match mode {
@@ -175,53 +187,218 @@ pub async fn run(base: &Path, mut cfg: RunConfig, mcp: bool, mode: Mode) -> anyh
         }
     });
 
-    
-    loop {
-        // drain engagement events
-        while let Ok(line) = rx.try_recv() { ui.ingest(line); }
-        // engagement finished?
-        if task.is_finished() {
-            ui.done = true;
-            ui.phase = "✓ complete".into();
-            if let Some((_, st)) = ui.targets.get_mut(0) { *st = "✅ done".into(); }
-        }
-        draw(&mut term, &ui)?;
+    let session = drive_tui_session(&mut io, ui, rx, task, cancel.clone()).await;
+    finish_tui_session(
+        &mut io,
+        session,
+        &workdir,
+        cancel.load(Ordering::Relaxed),
+        |code| eprintln!("  \x1b[1;31m⛔ RUN REFUSED\x1b[0m — {code}"),
+        |p| println!("  report → {}", p.display()),
+        |out| println!("  ✓ COMPLETE — {} · {}", crate::findings_summary(&out.findings), workdir.display()),
+    )
+}
 
-        // input (100ms tick keeps the UI live while the runner works)
-        if event::poll(Duration::from_millis(120))? {
-            if let Event::Key(k) = event::read()? {
-                let ctrl_c = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
-                match k.code {
-                    KeyCode::Esc => { cancel.store(true, Ordering::Relaxed); if ui.done { break; } ui.paused = true; }
-                    KeyCode::Char('c') if ctrl_c => { cancel.store(true, Ordering::Relaxed); if ui.done { break; } ui.paused = true; }
-                    KeyCode::Enter => {
-                        let line = std::mem::take(&mut ui.input);
-                        if matches!(line.trim(), "quit" | "/quit" | "exit") && ui.done { break; }
-                        let lines = ui.composer(&line);
-                        if ui.paused { cancel.store(true, Ordering::Relaxed); }
-                        for l in lines { ui.feed.push_back(l); }
-                    }
-                    KeyCode::Backspace => { ui.input.pop(); }
-                    KeyCode::Char(c) => { ui.input.push(c); }
-                    _ => {}
+trait TuiIo {
+    fn draw(&mut self, ui: &Ui) -> anyhow::Result<()>;
+    fn poll(&mut self) -> anyhow::Result<bool>;
+    fn read(&mut self) -> anyhow::Result<Event>;
+    fn leave_alt(&mut self) -> anyhow::Result<()>;
+    fn disable_raw(&mut self) -> anyhow::Result<()>;
+}
+
+struct CrosstermIo {
+    term: Terminal<CrosstermBackend<std::io::Stdout>>,
+}
+
+impl TuiIo for CrosstermIo {
+    fn draw(&mut self, ui: &Ui) -> anyhow::Result<()> {
+        draw(&mut self.term, ui)
+    }
+    fn poll(&mut self) -> anyhow::Result<bool> {
+        Ok(event::poll(Duration::from_millis(120))?)
+    }
+    fn read(&mut self) -> anyhow::Result<Event> {
+        Ok(event::read()?)
+    }
+    fn leave_alt(&mut self) -> anyhow::Result<()> {
+        execute!(stdout(), terminal::LeaveAlternateScreen)?;
+        Ok(())
+    }
+    fn disable_raw(&mut self) -> anyhow::Result<()> {
+        terminal::disable_raw_mode()?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct TuiSessionResult {
+    outcome: Option<harness::RunOutput>,
+    error: Option<anyhow::Error>,
+}
+
+async fn drive_tui_session<I: TuiIo>(
+    io: &mut I,
+    mut ui: Ui,
+    mut rx: tokio::sync::mpsc::Receiver<String>,
+    task: tokio::task::JoinHandle<harness::RunOutput>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> TuiSessionResult {
+    let mut task = Some(task);
+    let mut outcome: Option<harness::RunOutput> = None;
+    let mut error: Option<anyhow::Error> = None;
+    'ui: loop {
+        while let Ok(line) = rx.try_recv() { ui.ingest(line); }
+        if outcome.is_none() && task.as_ref().is_some_and(|t| t.is_finished()) {
+            let t = task.take().unwrap();
+            match crate::classify_join(t.await) {
+                crate::RunCompletion::Output(out) => {
+                    ui.apply_outcome(&out);
+                    outcome = Some(out);
+                }
+                crate::RunCompletion::Interrupted => {
+                    error = Some(anyhow::anyhow!("TUI run task failed to join"));
+                    break 'ui;
                 }
             }
         }
-        if ui.done && task.is_finished() && ui.input.is_empty() {
-            // brief grace so the final frame is visible; exit on next Esc/Enter handled above
+        if let Err(e) = io.draw(&ui) { error = Some(e); break 'ui; }
+        match io.poll() {
+            Ok(true) => match io.read() {
+                Ok(Event::Key(k)) => {
+                    let ctrl_c = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
+                    match k.code {
+                        KeyCode::Esc => { cancel.store(true, Ordering::Relaxed); if ui.done { break 'ui; } ui.paused = true; }
+                        KeyCode::Char('c') if ctrl_c => { cancel.store(true, Ordering::Relaxed); if ui.done { break 'ui; } ui.paused = true; }
+                        KeyCode::Enter => {
+                            let line = std::mem::take(&mut ui.input);
+                            if matches!(line.trim(), "quit" | "/quit" | "exit") && ui.done { break 'ui; }
+                            let lines = ui.composer(&line);
+                            if ui.paused { cancel.store(true, Ordering::Relaxed); }
+                            for l in lines { ui.feed.push_back(l); }
+                        }
+                        KeyCode::Backspace => { ui.input.pop(); }
+                        KeyCode::Char(c) => { ui.input.push(c); }
+                        _ => {}
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => { error = Some(e); break 'ui; }
+            },
+            Ok(false) => {}
+            Err(e) => { error = Some(e); break 'ui; }
         }
     }
+    if outcome.is_none() {
+        if let Some(t) = task.take() {
+            if !t.is_finished() { t.abort(); }
+            match crate::classify_join(t.await) {
+                crate::RunCompletion::Output(out) => {
+                    ui.apply_outcome(&out);
+                    outcome = Some(out);
+                }
+                crate::RunCompletion::Interrupted => {
+                    if error.is_none() {
+                        error = Some(anyhow::anyhow!("TUI run interrupted before producing a result"));
+                    }
+                }
+            }
+        } else if error.is_none() {
+            error = Some(anyhow::anyhow!("TUI run interrupted before producing a result"));
+        }
+    }
+    TuiSessionResult { outcome, error }
+}
 
-    let out = (&mut task).await.unwrap_or_default();
+fn finish_tui_session<I: TuiIo, R, P, C>(
+    io: &mut I,
+    session: TuiSessionResult,
+    workdir: &Path,
+    cancelled: bool,
+    on_refusal: R,
+    on_report: P,
+    on_complete: C,
+) -> anyhow::Result<()>
+where
+    R: FnOnce(&str),
+    P: FnOnce(&Path),
+    C: FnOnce(&harness::RunOutput),
+{
+    let TuiSessionResult { outcome, error } = session;
+    let denied_code = outcome.as_ref().and_then(|o| o.denied.clone());
+    let mut denied_persist: Option<anyhow::Result<()>> = None;
+    if let Some(code) = &denied_code {
+        denied_persist = Some(crate::persist_denied_status(workdir, code).map_err(anyhow::Error::from));
+    }
 
-    // ---- restore terminal ----
-    execute!(stdout(), terminal::LeaveAlternateScreen)?;
-    terminal::disable_raw_mode()?;
+    let mut restore_err: Option<anyhow::Error> = None;
+    if let Err(e) = io.leave_alt() {
+        restore_err = Some(e);
+    }
+    match io.disable_raw() {
+        Ok(()) => {}
+        Err(e) => match restore_err.take() {
+            Some(first) => restore_err = Some(anyhow::anyhow!("{first}; disable-raw-mode failed: {e}")),
+            None => restore_err = Some(e),
+        },
+    }
 
-    // generate report unless discarded; print a plain summary after leaving the TUI
-    if let Ok(p) = harness::report::typst_report(&out.target, &out.findings, &workdir) { println!("  report → {}", p.display()) }
-    crate::write_status_pub(&workdir, if cancel.load(Ordering::Relaxed) { "stopped" } else { "complete" }, "");
-    println!("  ✓ COMPLETE — {} · {}", crate::findings_summary(&out.findings), workdir.display());
+    if let Some(code) = denied_code {
+        let persist = denied_persist.unwrap();
+        if let Some(err) = error {
+            if let Some(re) = restore_err {
+                let mut msg = format!("{err}; terminal restore failed: {re}");
+                if let Err(pe) = &persist {
+                    msg.push_str(&format!("; {}", crate::denial_persist_failure(&code, pe)));
+                }
+                return Err(anyhow::anyhow!(msg));
+            }
+            if let Err(pe) = &persist {
+                return Err(anyhow::anyhow!(crate::denial_persist_failure(&code, pe)));
+            }
+            return Err(err);
+        }
+        if let Some(re) = restore_err {
+            let mut msg = format!("{re}");
+            if let Err(pe) = &persist {
+                msg.push_str(&format!("; {}", crate::denial_persist_failure(&code, pe)));
+            }
+            return Err(anyhow::anyhow!(msg));
+        }
+        return match persist {
+            Ok(()) => {
+                on_refusal(&code);
+                Err(anyhow::anyhow!(code))
+            }
+            Err(pe) => {
+                let msg = crate::denial_persist_failure(&code, &pe);
+                on_refusal(&msg);
+                Err(anyhow::anyhow!(msg))
+            }
+        };
+    }
+
+    if let Some(err) = error {
+        let _ = crate::write_status_checked(workdir, "interrupted", "");
+        if let Some(re) = restore_err {
+            return Err(anyhow::anyhow!("{err}; terminal restore failed: {re}"));
+        }
+        return Err(err);
+    }
+    if let Some(re) = restore_err {
+        let _ = crate::write_status_checked(workdir, "interrupted", "");
+        return Err(re);
+    }
+    let Some(out) = outcome else {
+        let _ = crate::write_status_checked(workdir, "interrupted", "");
+        return Err(anyhow::anyhow!("TUI run interrupted before producing a result"));
+    };
+
+    if let Ok(p) = harness::report::typst_report(&out.target, &out.findings, workdir) {
+        on_report(&p);
+    }
+    let _ = crate::write_status_checked(workdir, if cancelled { "stopped" } else { "complete" }, "");
+    on_complete(&out);
     Ok(())
 }
 
@@ -306,4 +483,339 @@ fn feed_span(l: &str) -> Line<'static> {
         else if low.contains("recon") || low.contains("vote") || low.contains("chain") { (Color::Cyan, l) }
         else { (Color::Gray, l) };
     Line::from(Span::styled(s.to_string(), Style::new().fg(color)))
+}
+
+
+#[cfg(test)]
+struct FakeIo {
+    fail_draw: Option<&'static str>,
+    fail_poll: Option<&'static str>,
+    fail_read: Option<&'static str>,
+    fail_leave: Option<&'static str>,
+    fail_disable: Option<&'static str>,
+    observe_dir: Option<std::path::PathBuf>,
+    observed_state_at_leave: Option<String>,
+    drawn_phases: Vec<String>,
+    calls: Vec<&'static str>,
+}
+
+#[cfg(test)]
+impl FakeIo {
+    fn ok() -> Self {
+        FakeIo {
+            fail_draw: None, fail_poll: None, fail_read: None,
+            fail_leave: None, fail_disable: None,
+            observe_dir: None, observed_state_at_leave: None,
+            drawn_phases: Vec::new(), calls: Vec::new(),
+        }
+    }
+    fn failing(which: &str) -> Self {
+        let mut io = Self::ok();
+        match which {
+            "draw" => io.fail_draw = Some("injected draw failure"),
+            "poll" => io.fail_poll = Some("injected poll failure"),
+            "read" => io.fail_read = Some("injected read failure"),
+            "leave" => io.fail_leave = Some("injected leave-alternate-screen failure"),
+            "disable" => io.fail_disable = Some("injected disable-raw-mode failure"),
+            other => panic!("unknown failure injection {other}"),
+        }
+        io
+    }
+}
+
+#[cfg(test)]
+impl TuiIo for FakeIo {
+    fn draw(&mut self, ui: &Ui) -> anyhow::Result<()> {
+        self.calls.push("draw");
+        self.drawn_phases.push(ui.phase.clone());
+        if let Some(e) = self.fail_draw { anyhow::bail!("{e}"); }
+        Ok(())
+    }
+    fn poll(&mut self) -> anyhow::Result<bool> {
+        self.calls.push("poll");
+        if let Some(e) = self.fail_poll { anyhow::bail!("{e}"); }
+        Ok(self.fail_read.is_some())
+    }
+    fn read(&mut self) -> anyhow::Result<Event> {
+        self.calls.push("read");
+        if let Some(e) = self.fail_read { anyhow::bail!("{e}"); }
+        Ok(Event::Resize(0, 0))
+    }
+    fn leave_alt(&mut self) -> anyhow::Result<()> {
+        self.calls.push("leave_alt");
+        if let Some(dir) = &self.observe_dir {
+            if let Ok(raw) = std::fs::read_to_string(dir.join("status.json")) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    self.observed_state_at_leave = v["state"].as_str().map(String::from);
+                }
+            }
+        }
+        if let Some(e) = self.fail_leave { anyhow::bail!("{e}"); }
+        Ok(())
+    }
+    fn disable_raw(&mut self) -> anyhow::Result<()> {
+        self.calls.push("disable_raw");
+        if let Some(e) = self.fail_disable { anyhow::bail!("{e}"); }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn completed_task(
+    rt: &tokio::runtime::Runtime,
+    out: harness::RunOutput,
+) -> tokio::task::JoinHandle<harness::RunOutput> {
+    rt.block_on(async move {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = ready_tx.send(());
+            out
+        });
+        // The task sends and returns in one poll; after receiving, it is complete.
+        ready_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        handle
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn verify_sec004b_tui_error_ordering() {
+    let code = "DENY_TARGET_OUTSIDE_GRANT: target has no host";
+    let root = std::env::temp_dir().join(format!(
+        "ns-sec004b-tui-err-{}-{}",
+        std::process::id(),
+        crate::now_ts_pub(),
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Completed denied task + each pre-restore terminal failure separately.
+    for inject in ["draw", "poll", "read"] {
+        let dir = root.join(format!("pre-{inject}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
+        let out = harness::RunOutput {
+            target: "http://".into(), workdir: dir.display().to_string(),
+            denied: Some(code.into()), ..Default::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let task = completed_task(&runtime, out);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        drop(tx);
+        let mut io = FakeIo::failing(inject);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = runtime.block_on(drive_tui_session(
+            &mut io,
+            Ui::new("http://", "m", "Black"),
+            rx,
+            task,
+            cancel,
+        ));
+        assert!(session.outcome.as_ref().and_then(|o| o.denied.as_deref()) == Some(code),
+            "{inject}: completed denied task output was lost on the error path");
+        assert!(session.error.is_some(), "{inject}: terminal failure must be returned");
+        assert!(io.drawn_phases.iter().all(|p| !p.contains("complete")),
+            "{inject}: UI claimed completion on failure: {:?}", io.drawn_phases);
+
+        let refusal = std::cell::RefCell::new(None::<String>);
+        let report = std::cell::Cell::new(false);
+        let complete = std::cell::Cell::new(false);
+        let mut restore_io = FakeIo::ok();
+        let res = finish_tui_session(
+            &mut restore_io, session, &dir, true,
+            |c| *refusal.borrow_mut() = Some(c.to_string()),
+            |_| report.set(true),
+            |_| complete.set(true),
+        );
+        assert!(res.is_err(), "{inject}: failure drive must return error");
+        assert!(!report.get() && !complete.get(), "{inject}: failure drive produced report/complete");
+        assert!(refusal.borrow().is_none(), "{inject}: broken terminal must not claim refusal was displayed");
+        let status: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+        assert_eq!(status["state"], "denied", "{inject}: acquired denial not finalized");
+        assert_eq!(status["reason"], code, "{inject}");
+        assert!(dir.join("keep.txt").is_file(), "{inject}");
+        for f in ["report.md", "report.json", "report.html", "report.pdf"] {
+            assert!(!dir.join(f).exists(), "{inject}: wrote {f}");
+        }
+    }
+
+    // Restoration failures with a completed denied task: persistence precedes restoration.
+    for inject in ["leave", "disable"] {
+        let dir = root.join(format!("restore-{inject}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
+        let out = harness::RunOutput {
+            target: "http://".into(), workdir: dir.display().to_string(),
+            denied: Some(code.into()), ..Default::default()
+        };
+        let mut io = FakeIo::failing(inject);
+        io.observe_dir = Some(dir.clone());
+        let refusal = std::cell::Cell::new(false);
+        let report = std::cell::Cell::new(false);
+        let complete = std::cell::Cell::new(false);
+        let res = finish_tui_session(
+            &mut io,
+            TuiSessionResult { outcome: Some(out), error: None },
+            &dir, true,
+            |_| refusal.set(true), |_| report.set(true), |_| complete.set(true),
+        );
+        let e = res.expect_err("restoration failure must be an error");
+        assert!(e.to_string().contains("injected"), "{inject}: {e}");
+        assert_eq!(io.observed_state_at_leave.as_deref(), Some("denied"),
+            "{inject}: denial must be finalized before fallible restoration");
+        assert!(!refusal.get() && !report.get() && !complete.get(),
+            "{inject}: broken terminal claimed refusal/report/complete");
+        let status: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+        assert_eq!(status["state"], "denied", "{inject}");
+        assert_eq!(status["reason"], code, "{inject}");
+        assert!(dir.join("keep.txt").is_file(), "{inject}");
+        for f in ["report.md", "report.json", "report.html", "report.pdf"] {
+            assert!(!dir.join(f).exists(), "{inject}: wrote {f}");
+        }
+    }
+
+    // R4: denial status persistence failure remains non-success and exposes the failure.
+    {
+        let missing = root.join("missing-denied");
+        let out = harness::RunOutput {
+            target: "http://".into(), workdir: missing.display().to_string(),
+            denied: Some(code.into()), ..Default::default()
+        };
+        let refusal = std::cell::RefCell::new(None::<String>);
+        let report = std::cell::Cell::new(false);
+        let complete = std::cell::Cell::new(false);
+        let mut io = FakeIo::ok();
+        let res = finish_tui_session(
+            &mut io,
+            TuiSessionResult { outcome: Some(out), error: None },
+            &missing, true,
+            |c| *refusal.borrow_mut() = Some(c.to_string()),
+            |_| report.set(true),
+            |_| complete.set(true),
+        );
+        let e = res.expect_err("persistence failure must be a non-success error");
+        let msg = e.to_string();
+        assert!(msg.contains(code) && msg.contains("denial status not persisted"), "{msg}");
+        let shown = refusal.borrow().clone().unwrap_or_default();
+        assert!(shown.contains(code) && shown.contains("denial status not persisted"),
+            "refusal must expose persistence failure: {shown}");
+        assert!(!report.get() && !complete.get());
+        assert!(!missing.join("status.json").exists(), "persistence failure claimed a status file");
+    }
+
+    // Unfinished task producing no output: interruption/error, never denial or complete.
+    {
+        let dir = root.join("unfinished");
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let task = runtime.spawn(async { std::future::pending::<harness::RunOutput>().await });
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        drop(tx);
+        let mut io = FakeIo::failing("draw");
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = runtime.block_on(drive_tui_session(
+            &mut io, Ui::new("http://", "m", "Black"), rx, task, cancel,
+        ));
+        assert!(session.outcome.is_none(), "unfinished task invented output");
+        assert!(session.error.is_some(), "unfinished task must classify as interrupted/error");
+        assert!(io.drawn_phases.iter().all(|p| !p.contains("complete")),
+            "unfinished drive claimed complete phase: {:?}", io.drawn_phases);
+        let refusal = std::cell::Cell::new(false);
+        let report = std::cell::Cell::new(false);
+        let complete = std::cell::Cell::new(false);
+        let mut restore_io = FakeIo::ok();
+        let res = finish_tui_session(
+            &mut restore_io, session, &dir, false,
+            |_| refusal.set(true), |_| report.set(true), |_| complete.set(true),
+        );
+        assert!(res.is_err(), "interrupted TUI run must return error");
+        assert!(!refusal.get() && !report.get() && !complete.get());
+        let status: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+        assert_eq!(status["state"], "interrupted");
+        assert_ne!(status["state"], "denied");
+        assert_ne!(status["state"], "complete");
+        for f in ["report.md", "report.json", "report.html", "report.pdf"] {
+            assert!(!dir.join(f).exists(), "interrupted run wrote {f}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+pub(crate) fn verify_sec004b_tui_denial() {
+    let code = "DENY_TARGET_OUTSIDE_GRANT: target has no host";
+    let dir = std::env::temp_dir().join(format!(
+        "ns-sec004b-tui-{}-{}",
+        std::process::id(),
+        crate::now_ts_pub(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
+    let out = harness::RunOutput {
+        target: "http://".into(),
+        workdir: dir.display().to_string(),
+        denied: Some(code.into()),
+        ..Default::default()
+    };
+
+    let mut ui = Ui::new("http://", "m", "Black");
+    ui.apply_outcome(&out);
+    assert!(ui.done);
+    assert!(ui.phase.contains("refused") && !ui.phase.contains("complete"), "phase: {}", ui.phase);
+    let (_, target_state) = &ui.targets[0];
+    assert!(!target_state.contains("done") && target_state.contains("refused"), "state: {target_state}");
+
+    let refusal = std::cell::RefCell::new(Some(String::new()));
+    let report_called = std::cell::Cell::new(false);
+    let complete_called = std::cell::Cell::new(false);
+    let mut io = FakeIo::ok();
+    let session = TuiSessionResult { outcome: Some(out), error: None };
+    let res = finish_tui_session(
+        &mut io,
+        session,
+        &dir,
+        true,
+        |code| { *refusal.borrow_mut() = Some(code.to_string()); },
+        |_| report_called.set(true),
+        |_| complete_called.set(true),
+    );
+    assert!(res.is_err(), "denied TUI run must surface an error");
+    assert_eq!(res.unwrap_err().to_string(), code);
+    assert_eq!(refusal.borrow().as_deref(), Some(code));
+    assert!(!report_called.get(), "denied TUI run generated/reported a report");
+    assert!(!complete_called.get(), "denied TUI run claimed completion");
+    let status: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status["state"], "denied");
+    assert_eq!(status["reason"], code);
+    for f in ["report.md", "report.json", "report.html", "report.pdf"] {
+        assert!(!dir.join(f).exists(), "denied TUI run wrote {f}");
+    }
+    assert!(dir.join("keep.txt").is_file(), "denied TUI run removed workdir");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let src = include_str!("tui.rs");
+    let finish = src.find("pub(crate) fn finish_tui_session").unwrap();
+    let body = &src[finish..];
+    let denied = body.find("if let Some(code) = denied_code").unwrap();
+    let typst = body.find("typst_report(").unwrap();
+    let complete_status = body.find("write_status_checked(workdir, if cancelled").unwrap();
+    assert!(denied < typst, "denied branch must precede report generation");
+    assert!(denied < complete_status, "denied branch must precede completion status");
+    let persist = body.find("persist_denied_status").unwrap();
+    let restore = body.find("io.leave_alt()").unwrap();
+    assert!(persist < restore, "acquired denial must be finalized before terminal restoration");
+}
+
+#[test]
+fn sec004b_tui_denial_ordering() {
+    verify_sec004b_tui_denial();
+}
+
+
+#[test]
+fn sec004b_tui_terminal_error_ordering() {
+    verify_sec004b_tui_error_ordering();
 }

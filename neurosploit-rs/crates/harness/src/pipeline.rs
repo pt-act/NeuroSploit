@@ -75,7 +75,7 @@ fn aborted(cfg: &RunConfig) -> RunOutput {
 /// As [`aborted`], but records a machine-readable denial code so the CLI can
 /// exit non-zero and the reason is auditable — a refused engagement is a
 /// result the operator must be able to prove, not a silent no-op.
-fn aborted_with(cfg: &RunConfig, denied: Option<String>) -> RunOutput {
+pub(crate) fn aborted_with(cfg: &RunConfig, denied: Option<String>) -> RunOutput {
     RunOutput {
         target: cfg.target.clone(),
         findings: vec![],
@@ -86,6 +86,11 @@ fn aborted_with(cfg: &RunConfig, denied: Option<String>) -> RunOutput {
         artifacts: vec![],
         denied,
     }
+}
+
+/// The one shared drop-summary emitter for tool-recon normal exits.
+pub(crate) async fn emit_drop_summary(drops: &crate::drop_log::DropLog, tx: &Sender<String>) {
+    let _ = tx.send(format!("dropped: {}", drops.count())).await;
 }
 
 const AUTHORIZATION_PREAMBLE: &str = "\
@@ -2034,6 +2039,12 @@ fn tool_run_cfg(cfg: &RunConfig) -> crate::toolbox::ToolRunConfig {
 }
 
 pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+    let cancel = pool.cancel_handle();
+
     pool.set_progress(tx.clone());
     pool.set_token_limit(cfg.budget.token_limit);
 
@@ -2260,7 +2271,7 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
     // on the host. Ensured up-front so a missing runtime is reported before any
     // work, and never silently downgraded to host execution.
     if let Some(image) = cfg.sandbox.as_deref() {
-        let mut sc = crate::sandbox::SandboxConfig::default();
+        let mut sc = crate::sandbox::SandboxConfig::for_engagement(&cfg.run_id);
         if !image.trim().is_empty() { sc = sc.with_image(image); }
         if let Some(w) = cfg.workdir.as_deref() { sc = sc.mounting(w); }
         let proxy_env: Vec<(String,String)> = std::env::var("NEUROSPLOIT_PROXY").ok()
@@ -2379,7 +2390,7 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
     // Wildcard engagement: deterministically enumerate + liveness-filter the
     // in-scope subdomains and fold them into the surface, so the run tests the
     // whole authorized domain, not just the seed host.
-    let subdomains = if cfg.offline { String::new() } else { enumerate_subdomains(&cfg, &tx).await };
+    let subdomains = if cfg.offline { String::new() } else { enumerate_subdomains(&cfg, &tx, &cancel, &drops).await };
     // Live hosts discovered (parsed from the block) — fed to the tool-recon pass.
     let live_hosts: Vec<String> = subdomains.lines()
         .filter_map(|l| l.trim().strip_prefix("- https://").map(|r| r.split_whitespace().next().unwrap_or("").to_string()))
@@ -2399,14 +2410,14 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
         String::new()
     } else {
         if let Some(sb) = engagement_sandbox(&cfg) {
-            kali_provision_recon_tools(&sb, &tx).await;
+            kali_provision_recon_tools(&sb, &tx, &cancel, &drops).await;
         }
         // Budget scales with the host count (one per-host budget per wave of
         // parallel hosts); a fixed 90 s cut off every wildcard run.
         let budget = tool_recon_budget_secs(live_hosts.len(), cfg.stealth);
         match tokio::time::timeout(
             std::time::Duration::from_secs(budget),
-            kali_tool_recon(&cfg, &live_hosts, &tx),
+            kali_tool_recon(&cfg, &live_hosts, &tx, &cancel, &drops),
         ).await {
             Ok(result) => result,
             Err(_) => {
@@ -3285,7 +3296,7 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
     let _ = graph_checkpoint(&cfg, &recon, &findings, "validated", &[], &tx).await;
 
     // ---- 5. Attack chaining: multi-round post-exploitation pivots ------
-    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx).await;
+    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx, &drops).await;
     findings.extend(chained);
     findings = dedup_findings(findings);
     let findings = refute_pass(findings, pool, effective_vote_n(&cfg), &tx).await;
@@ -3531,6 +3542,11 @@ async fn exploration_loop(
 
 /// White-box engagement: analyse a repository's source for vulnerabilities.
 pub async fn run_whitebox(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+
     pool.set_progress(tx.clone());
     let _ = tx.send(format!("WHITEBOX · repo: {} · {} code agents · models: {}", cfg.target, lib.code.len(),
         pool.candidates.iter().map(|m| m.label()).collect::<Vec<_>>().join(", "))).await;
@@ -3706,7 +3722,7 @@ pub async fn run_whitebox(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: S
     }
     let _ = tx.send(format!("{} candidate finding(s) (deduped) — validating", candidates.len())).await;
     let mut findings = validate(Some(&cfg), candidates, pool, CODE_VOTE_SYS, effective_vote_n(&cfg), &tx).await;
-    let chained = attack_chain(pool, &cfg, &"{}".to_string(), &findings, &lib.chains, &tx).await;
+    let chained = attack_chain(pool, &cfg, &"{}".to_string(), &findings, &lib.chains, &tx, &drops).await;
     findings.extend(chained);
     findings = dedup_findings(findings);
     let findings = refute_pass(findings, pool, effective_vote_n(&cfg), &tx).await;
@@ -3745,6 +3761,11 @@ fn whitebox_user_prompt(ag: &Agent, ctx: &str) -> String {
 /// pipeline — code-review findings become *leads* that guide live exploitation
 /// (with credentials/auth so testing is authenticated).
 pub async fn run_greybox(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+
     pool.set_progress(tx.clone());
     let repo = cfg.repo.clone().unwrap_or_default();
     let _ = tx.send(format!("GREYBOX · live: {} · repo: {} · {} code agents",
@@ -3960,7 +3981,7 @@ pub async fn run_greybox(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Se
     }
     let _ = tx.send(format!("{} candidate finding(s) (deduped) — validating", candidates.len())).await;
     let mut findings = validate(Some(&cfg), candidates, pool, VOTE_SYS, effective_vote_n(&cfg), &tx).await;
-    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx).await;
+    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx, &drops).await;
     findings.extend(chained);
     findings = dedup_findings(findings);
     let findings = refute_pass(findings, pool, effective_vote_n(&cfg), &tx).await;
@@ -4196,9 +4217,12 @@ async fn graph_checkpoint(
 }
 
 async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
-                      confirmed: &[Finding], chains: &[Agent], tx: &Sender<String>) -> Vec<Finding> {
+                      confirmed: &[Finding], chains: &[Agent], tx: &Sender<String>,
+                      drops: &crate::drop_log::DropLog) -> Vec<Finding> {
     let max_rounds = cfg.chain_depth;
-    if max_rounds == 0 || confirmed.is_empty() || pool.stop_exploiting() {
+    let cancel = pool.cancel_handle();
+    if max_rounds == 0 || confirmed.is_empty() || pool.stop_exploiting()
+        || cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return vec![];
     }
     let recipes: String = chains.iter().map(|a| format!("- {}", a.title.replace(" Agent", ""))).collect::<Vec<_>>().join("\n");
@@ -4325,6 +4349,7 @@ async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
     sort_frontier(&mut frontier, &prio);
 
     for round in 1..=max_rounds {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
         // Seeds: dependency-ready steps first (each with its exact step), then
         // the freshest footholds by chain value.
         let mut seeds: Vec<(Finding, String)> = Vec::new();
@@ -4468,7 +4493,7 @@ async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
         // A verified one becomes a confirmed-access loot line, so the next round
         // starts from "you are authenticated here" rather than "try this maybe".
         {
-            let creds = crate::credtest::parse_loot(&loot);
+            let creds = crate::credtest::parse_loot(&loot, drops);
             if !creds.is_empty() {
                 let mut hosts_hint = crate::credtest::known_hosts(recon, &loot);
                 // A credential with no host named in its loot line still has
@@ -4479,12 +4504,20 @@ async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
                 if !own_host.is_empty() && !hosts_hint.contains(&own_host) { hosts_hint.push(own_host); }
                 let mut results = Vec::new();
                 for c in &creds {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     let targets: Vec<String> = if c.host.is_empty() { hosts_hint.clone() } else { vec![c.host.clone()] };
                     for h in targets.iter().take(5) {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                         for svc in crate::credtest::services_for(c) {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                             let secs = 15u64;
-                            let r = crate::credtest::probe(c, h, svc, secs, |cmd| async move {
-                                recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                            let cancel_probe = cancel.clone();
+                            let r = crate::credtest::probe(c, h, svc, secs, |cmd| {
+                                let cancel_probe = cancel_probe.clone();
+                                async move {
+                                    if cancel_probe.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                                    recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                                }
                             }).await;
                             if let Some(r) = r { results.push(r); }
                         }
@@ -4506,14 +4539,24 @@ async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
                 // a lead the next round might not act on.
                 let mut privesc_lines: Vec<String> = Vec::new();
                 for r in results.iter().filter(|r| r.verified && (r.service == "ssh" || r.service == "winrm")) {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     let secs = 20u64;
+                    let cancel_priv = cancel.clone();
                     let facts = if r.service == "ssh" {
-                        crate::privesc::linux_privesc(&r.credential, &r.host, secs, |cmd| async move {
-                            recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                        crate::privesc::linux_privesc(&r.credential, &r.host, secs, |cmd| {
+                            let cancel_priv = cancel_priv.clone();
+                            async move {
+                                if cancel_priv.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                                recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                            }
                         }).await
                     } else {
-                        crate::privesc::windows_privesc(&r.credential, &r.host, secs, |cmd| async move {
-                            recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                        crate::privesc::windows_privesc(&r.credential, &r.host, secs, |cmd| {
+                            let cancel_priv = cancel_priv.clone();
+                            async move {
+                                if cancel_priv.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                                recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                            }
                         }).await
                     };
                     if let Some(f) = facts {
@@ -4541,10 +4584,17 @@ async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
                 if !own_host.is_empty() && !hosts_hint.contains(&own_host) { hosts_hint.push(own_host); }
                 let mut jwt_lines: Vec<String> = Vec::new();
                 for t in &tokens {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     for h in hosts_hint.iter().take(3) {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                         let secs = 15u64;
-                        if let Some(f) = crate::jwt_probe::probe_all(t, h, secs, |cmd| async move {
-                            recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                        let cancel_jwt = cancel.clone();
+                        if let Some(f) = crate::jwt_probe::probe_all(t, h, secs, drops, |cmd| {
+                            let cancel_jwt = cancel_jwt.clone();
+                            async move {
+                                if cancel_jwt.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                                recon_tool_timed(cfg, "sh", &cmd, secs + 5).await
+                            }
                         }).await {
                             if f.loot.iter().any(|l| l.contains("VERIFIED")) {
                                 let _ = tx.send(format!("🪪 JWT attack on {h}: {}", f.loot.iter().filter(|l| l.contains("VERIFIED")).cloned().collect::<Vec<_>>().join("; "))).await;
@@ -4569,9 +4619,12 @@ async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
                 if !host.is_empty() {
                     let svc_facts = crate::svc_probe::parse_nmap(&combined);
                     let cfg_ref = &cfg;
+                    let cancel_nday = cancel.clone();
                     let nday = crate::nday_restore::probe_nday(&svc_facts, block, &host, 15, |cmd| {
                         let cmd = cmd.clone();
+                        let cancel_nday = cancel_nday.clone();
                         async move {
+                            if cancel_nday.load(std::sync::atomic::Ordering::Relaxed) { return None; }
                             recon_tool_timed(cfg_ref, "sh", &cmd, 20).await
                         }
                     }).await;
@@ -6430,8 +6483,10 @@ async fn finish(cfg: RunConfig, _lib: &Library, pool: &ModelPool, recon: String,
     // run, kill it after), unless the operator asked to keep it.
     if cfg.sandbox.is_some() && !std::env::var("NEUROSPLOIT_KEEP_SANDBOX").map(|v| v == "1" || v == "true").unwrap_or(false) {
         if let Some(sb) = engagement_sandbox(&cfg) {
-            sb.teardown().await;
-            let _ = tx.send("notify: 📦 Kali sandbox torn down".into()).await;
+            match sb.teardown().await {
+                Ok(()) => { let _ = tx.send("notify: 📦 Kali sandbox torn down".into()).await; }
+                Err(e) => { let _ = tx.send(format!("notify: ⚠ sandbox teardown failed: {e}")).await; }
+            }
         }
     }
 
@@ -7602,6 +7657,11 @@ const CONTAINER_TOOLING: &str = "TOOLING (all read-only, provision on demand, ti
 /// packages, exposed secrets, misconfigurations, and produce an SBOM. Mirrors
 /// the host pipeline; the target is an image ref and the agent set is `container`.
 pub async fn run_container(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+
     pool.set_progress(tx.clone());
     // The SBOM lands next to the run's pocs.
     if let Some(w) = cfg.workdir.as_deref() { let _ = std::fs::create_dir_all(std::path::Path::new(w).join("sbom")); }
@@ -7718,7 +7778,7 @@ pub async fn run_container(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: 
     let candidates = dedup_findings(all_raw_findings);
     let _ = tx.send(format!("{} finding(s) (deduped) - validating", candidates.len())).await;
     let mut findings = validate(Some(&cfg), candidates, pool, VOTE_SYS, effective_vote_n(&cfg), &tx).await;
-    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx).await;
+    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx, &drops).await;
     findings.extend(chained);
     findings = dedup_findings(findings);
     let findings = refute_pass(findings, pool, effective_vote_n(&cfg), &tx).await;
@@ -7736,7 +7796,37 @@ fn shq(s: &str) -> String {
 /// The output is bounded facts (manifest flags, permissions, exported entry
 /// points, signing, hosts, secret-shaped strings) that the specialist agents
 /// then verify. A tool that is not installed is skipped and said so.
-async fn mobile_static_recon(cfg: &RunConfig, info: &crate::artifact::Info, tx: &Sender<String>) -> String {
+async fn mobile_static_recon(
+    cfg: &RunConfig,
+    info: &crate::artifact::Info,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+) -> String {
+    let cfg_run = cfg.clone();
+    let cancel_run = cancel.clone();
+    mobile_static_recon_with(cfg, info, tx, cancel, drops, move |tool, cmd| {
+        let cfg = cfg_run.clone();
+        let cancel = cancel_run.clone();
+        async move {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            recon_tool(&cfg, &tool, &cmd).await
+        }
+    }).await
+}
+
+async fn mobile_static_recon_with<F, Fut>(
+    cfg: &RunConfig,
+    info: &crate::artifact::Info,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+    runner: F,
+) -> String
+where
+    F: Fn(String, String) -> Fut + Clone,
+    Fut: std::future::Future<Output = Option<String>>,
+{
     use crate::artifact::Platform;
     let wd = cfg.workdir.clone().unwrap_or_else(|| std::env::temp_dir().display().to_string());
     let work = format!("{}/mobile_work", wd.trim_end_matches('/'));
@@ -7777,7 +7867,8 @@ async fn mobile_static_recon(cfg: &RunConfig, info: &crate::artifact::Info, tx: 
     let mut block = format!("\n\nDETERMINISTIC STATIC PASS ({} artifact; fixed tool order — verify each fact before reporting):\n", info.platform.as_str());
     let (mut ran, mut skipped) = (0usize, Vec::new());
     for (tool, what, cmd) in steps {
-        match recon_tool(cfg, tool, &cmd).await {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+        match runner(tool.to_string(), cmd).await {
             Some(out) => {
                 ran += 1;
                 let clipped: String = out.chars().take(6000).collect();
@@ -7792,7 +7883,7 @@ async fn mobile_static_recon(cfg: &RunConfig, info: &crate::artifact::Info, tx: 
     // pulled off a live host gets the exact same treatment as a local artifact.
     if matches!(info.platform, Platform::Binary) && cfg.sandbox.is_none() {
         let work_dir = std::path::PathBuf::from(&work);
-        let (deep_block, deep_ran, mut deep_skipped) = crate::re_tools::deep_native_pass(cfg, &info.path, &work_dir).await;
+        let (deep_block, deep_ran, mut deep_skipped) = crate::re_tools::deep_native_pass(cfg, &info.path, &work_dir, cancel, drops).await;
         block.push_str(&deep_block);
         ran += deep_ran;
         skipped.append(&mut deep_skipped);
@@ -7810,6 +7901,7 @@ async fn mobile_static_recon(cfg: &RunConfig, info: &crate::artifact::Info, tx: 
         block.push_str("DYNAMIC EXECUTION: allowed ONLY inside the engagement sandbox. Never run the artifact on the host.\n");
     }
     let _ = tx.send(format!("🛠 mobile static pass: {ran} step(s) produced output, {} skipped", skipped.len())).await;
+    emit_drop_summary(drops, tx).await;
     block
 }
 
@@ -7820,6 +7912,11 @@ const MOBILE_TOOLING: &str = "TOOLING (all HEADLESS; provision on demand, time-b
 /// run the mobile RE agents. Mirrors the host pipeline but the target is a file
 /// and the agent set is `mobile`.
 pub async fn run_mobile(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+
     pool.set_progress(tx.clone());
     let _ = tx.send(format!("MOBILE/BINARY - artifact: {} - {} mobile agents - models: {}", cfg.target, lib.mobile.len(),
         pool.candidates.iter().map(|m| m.label()).collect::<Vec<_>>().join(", "))).await;
@@ -7833,8 +7930,9 @@ pub async fn run_mobile(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sen
         let _ = tx.send(format!("artifact: {} · {} ({}) · {} bytes · sha256 {}", i.name, i.platform.as_str(), i.kind, i.size, i.sha256)).await;
         if let Some(w) = &i.warning { let _ = tx.send(format!("notify: ⚠ {w}")).await; }
     }
+    let cancel_m = pool.cancel_handle();
     let static_facts = match (&info, cfg.offline) {
-        (Some(i), false) => mobile_static_recon(&cfg, i, &tx).await,
+        (Some(i), false) => mobile_static_recon(&cfg, i, &tx, &cancel_m, &drops).await,
         _ => String::new(),
     };
     let recon = if cfg.offline {
@@ -7979,7 +8077,7 @@ pub async fn run_mobile(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sen
     let candidates = dedup_findings(all_raw_findings);
     let _ = tx.send(format!("{} candidate finding(s) (deduped) - validating", candidates.len())).await;
     let mut findings = validate(Some(&cfg), candidates, pool, VOTE_SYS, effective_vote_n(&cfg), &tx).await;
-    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx).await;
+    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx, &drops).await;
     findings.extend(chained);
     findings = dedup_findings(findings);
     let findings = refute_pass(findings, pool, effective_vote_n(&cfg), &tx).await;
@@ -7995,6 +8093,11 @@ pub(crate) const HOST_TOOLING: &str = "TOOLING (best on Kali): nmap/rustscan (po
 /// Infrastructure engagement: scan/enumerate an IP/host and run Linux/Windows/AD
 /// agents. Mirrors the web pipeline but selects from the `infra` agent set.
 pub async fn run_host(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+
     pool.set_progress(tx.clone());
     let _ = tx.send(format!("HOST · target: {} · {} infra agents · models: {}", cfg.target, lib.infra.len(),
         pool.candidates.iter().map(|m| m.label()).collect::<Vec<_>>().join(", "))).await;
@@ -8029,7 +8132,8 @@ pub async fn run_host(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sende
         if !cfg.target.starts_with("http://") && !cfg.target.starts_with("https://") {
             let host = crate::scope::host_of(&cfg.target);
             if !host.is_empty() {
-                let svc_output = crate::svc_probe::scan_enrich_and_lookup(&cfg, &host, &tx).await;
+                let cancel_svc = pool.cancel_handle();
+                let svc_output = crate::svc_probe::scan_enrich_and_lookup(&cfg, &host, &tx, &cancel_svc).await;
                 // Nday restore: attempt to verify CVE candidates from searchsploit
                 if !svc_output.is_empty() && !cfg.offline {
                     let svc_facts = crate::svc_probe::parse_nmap(&svc_output);
@@ -8065,11 +8169,13 @@ pub async fn run_host(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sende
         if matches!(prof, Some(crate::profile::Profile::Network) | Some(crate::profile::Profile::Ad)) {
             if let Some(creds) = cfg.creds_path.as_deref().and_then(|p| crate::creds::Creds::load(Path::new(p))) {
                 if let Some(ssh) = &creds.ssh {
-                    r.push_str(&crate::kernel_recon::linux_kernel_facts(&cfg, ssh, &tx).await);
+                    let cancel_k = pool.cancel_handle();
+                    r.push_str(&crate::kernel_recon::linux_kernel_facts(&cfg, ssh, &tx, &cancel_k).await);
                 }
                 if let Some(win) = &creds.win {
                     if let Some(wd) = cfg.workdir.as_deref() {
-                        r.push_str(&crate::winbin_harvest::harvest_and_analyze(&cfg, win, Path::new(wd), &tx).await);
+                        let cancel_w = pool.cancel_handle();
+                        r.push_str(&crate::winbin_harvest::harvest_and_analyze(&cfg, win, Path::new(wd), &tx, &cancel_w, &drops).await);
                     }
                 }
             }
@@ -8237,7 +8343,7 @@ pub async fn run_host(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sende
     }
     let _ = tx.send(format!("{} candidate finding(s) (deduped) — validating", candidates.len())).await;
     let mut findings = validate(Some(&cfg), candidates, pool, VOTE_SYS, effective_vote_n(&cfg), &tx).await;
-    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx).await;
+    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx, &drops).await;
     findings.extend(chained);
     findings = dedup_findings(findings);
     let findings = refute_pass(findings, pool, effective_vote_n(&cfg), &tx).await;
@@ -8439,7 +8545,7 @@ pub(crate) async fn recon_tool_timed(cfg: &RunConfig, tool: &str, command: &str,
         return None;
     }
     if let Some(image) = cfg.sandbox.as_deref() {
-        let mut sc = crate::sandbox::SandboxConfig::default();
+        let mut sc = crate::sandbox::SandboxConfig::for_engagement(&cfg.run_id);
         if !image.trim().is_empty() { sc = sc.with_image(image); }
         let sb = crate::sandbox::Sandbox::new(sc).ok()?;
         // The container was ensured up earlier in run(); install the tool on
@@ -8461,7 +8567,7 @@ pub(crate) async fn recon_tool_timed(cfg: &RunConfig, tool: &str, command: &str,
 /// was ensured up earlier in run()). None when not sandboxed.
 fn engagement_sandbox(cfg: &RunConfig) -> Option<crate::sandbox::Sandbox> {
     let image = cfg.sandbox.as_deref()?;
-    let mut sc = crate::sandbox::SandboxConfig::default();
+    let mut sc = crate::sandbox::SandboxConfig::for_engagement(&cfg.run_id);
     if !image.trim().is_empty() { sc = sc.with_image(image); }
     crate::sandbox::Sandbox::new(sc).ok()
 }
@@ -8469,15 +8575,44 @@ fn engagement_sandbox(cfg: &RunConfig) -> Option<crate::sandbox::Sandbox> {
 /// Install the recon toolbox in the Kali sandbox on demand (idempotent — skips
 /// anything already present). Runs once per engagement. Best-effort: a tool that
 /// fails to install just won't be used.
-async fn kali_provision_recon_tools(sb: &crate::sandbox::Sandbox, tx: &Sender<String>) {
+async fn kali_provision_recon_tools(
+    sb: &crate::sandbox::Sandbox,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+) {
+    let sb = sb.clone();
+    kali_provision_recon_tools_with(
+        tx,
+        cancel,
+        drops,
+        move |cmd| {
+            let sb = sb.clone();
+            async move { sb.exec(&cmd).await }
+        },
+    ).await
+}
+
+async fn kali_provision_recon_tools_with<F, Fut>(
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+    runner: F,
+) where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::sandbox::ExecResult, String>>,
+{
+    let _ = drops;
     // Which recon tools are missing?
-    let check = sb.exec("for t in subfinder httpx katana gau waybackurls nuclei naabu dnsx assetfinder gf qsreplace anew; do command -v $t >/dev/null 2>&1 || echo $t; done").await;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return; }
+    let check = runner("for t in subfinder httpx katana gau waybackurls nuclei naabu dnsx assetfinder gf qsreplace anew; do command -v $t >/dev/null 2>&1 || echo $t; done".to_string()).await;
     let missing: Vec<String> = check.map(|o| o.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default();
     if missing.is_empty() { return; }
     let _ = tx.send(format!("📦 provisioning Kali recon tools: {}", missing.join(", "))).await;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return; }
     // ProjectDiscovery + bug-bounty tools install via `go install`; a couple via apt.
     // Install Go first if needed, then the PD suite in one shot.
-    let _ = sb.exec("command -v go >/dev/null 2>&1 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq golang-go) ; true").await;
+    let _ = runner("command -v go >/dev/null 2>&1 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq golang-go) ; true".to_string()).await;
     let go = |pkg: &str| format!("GOBIN=/usr/local/bin go install -v {pkg}@latest 2>/dev/null; true");
     let pd: &[(&str, &str)] = &[
         ("subfinder", "github.com/projectdiscovery/subfinder/v2/cmd/subfinder"),
@@ -8494,22 +8629,23 @@ async fn kali_provision_recon_tools(sb: &crate::sandbox::Sandbox, tx: &Sender<St
         ("anew", "github.com/tomnomnom/anew"),
     ];
     for (bin, pkg) in pd {
-        if missing.iter().any(|m| m == bin) { let _ = sb.exec(&go(pkg)).await; }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
+        if missing.iter().any(|m| m == bin) { let _ = runner(go(pkg)).await; }
     }
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return; }
     // nuclei templates (quietly).
-    if missing.iter().any(|m| m == "nuclei") { let _ = sb.exec("nuclei -update-templates -silent 2>/dev/null; true").await; }
+    if missing.iter().any(|m| m == "nuclei") { let _ = runner("nuclei -update-templates -silent 2>/dev/null; true".to_string()).await; }
 
     // Every install above ends in `2>/dev/null; true`, so none of them can fail
     // loudly. That made "📦 provisioning Kali recon tools: …" a promise with no
     // result attached: a run could print it, install nothing, and then spend its
     // tool rounds rediscovering that the tools were missing. Check what actually
     // landed and say so.
-    let after = sb
-        .exec(&format!(
-            "for t in {}; do command -v $t >/dev/null 2>&1 || echo $t; done",
-            missing.join(" ")
-        ))
-        .await;
+    let after = runner(format!(
+        "for t in {}; do command -v $t >/dev/null 2>&1 || echo $t; done",
+        missing.join(" ")
+    ))
+    .await;
     let still_missing: Vec<String> = match after {
         Ok(o) => o.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
         // The check itself failed — say that rather than imply success.
@@ -8683,8 +8819,17 @@ async fn read_sensitive_files(
     found
 }
 
-async fn recon_one_host(cfg: &RunConfig, host: &str, crawl_depth: usize, url_cap: usize, intensity: usize, light: bool) -> HostRecon {
+async fn recon_one_host(
+    cfg: &RunConfig,
+    host: &str,
+    crawl_depth: usize,
+    url_cap: usize,
+    intensity: usize,
+    light: bool,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> HostRecon {
     let mut r = HostRecon { host: host.to_string(), ..Default::default() };
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return r; }
     // Under --evasion the UA is a browser UA; otherwise attribution is explicit.
     let ua = default_user_agent();
     let ua_arg = format!("-A '{ua}'");
@@ -8818,7 +8963,13 @@ async fn recon_one_host(cfg: &RunConfig, host: &str, crawl_depth: usize, url_cap
 /// Hosts are recon-ed in parallel (bounded) but each host sequentially, every
 /// result stays attributed to its host, and the block is filled round-robin
 /// across hosts so no host crowds the others out of the size caps.
-async fn kali_tool_recon(cfg: &RunConfig, hosts: &[String], tx: &Sender<String>) -> String {
+async fn kali_tool_recon(
+    cfg: &RunConfig,
+    hosts: &[String],
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+) -> String {
     let seed = crate::scope::host_of(&cfg.target);
     let mut targets: Vec<String> = Vec::new();
     if !seed.is_empty() { targets.push(seed); }
@@ -8827,7 +8978,10 @@ async fn kali_tool_recon(cfg: &RunConfig, hosts: &[String], tx: &Sender<String>)
     let light_targets: Vec<String> = targets.iter().skip(cap).take(recon_light_hosts()).cloned().collect();
     let dropped = targets.len().saturating_sub(cap + light_targets.len());
     targets.truncate(cap);
-    if targets.is_empty() { return String::new(); }
+    if targets.is_empty() {
+        emit_drop_summary(drops, tx).await;
+        return String::new();
+    }
     let mut all_targets = targets.clone();
     all_targets.extend(light_targets.iter().cloned());
 
@@ -8840,6 +8994,10 @@ async fn kali_tool_recon(cfg: &RunConfig, hosts: &[String], tx: &Sender<String>)
     };
     let par = recon_par_for(cfg.stealth);
     let per_host = recon_host_secs();
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        emit_drop_summary(drops, tx).await;
+        return String::new();
+    }
 
     let _ = tx.send(format!(
         "🛠 tool-recon over {} host(s) ({} full + {} light), {par} at a time (depth {crawl_depth}, cap {url_cap} URLs/host){}…",
@@ -8850,10 +9008,14 @@ async fn kali_tool_recon(cfg: &RunConfig, hosts: &[String], tx: &Sender<String>)
     let mut results: Vec<HostRecon> = stream::iter(all_targets.iter().cloned().map(|h| { let light = light_targets.contains(&h); (h, light) }))
         .map(|(host, light)| {
             let txc = tx.clone();
+            let cancel = cancel.clone();
             async move {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return HostRecon { host, ..Default::default() };
+                }
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(per_host),
-                    recon_one_host(cfg, &host, crawl_depth, url_cap, intensity, light),
+                    recon_one_host(cfg, &host, crawl_depth, url_cap, intensity, light, &cancel),
                 ).await {
                     Ok(r) => r,
                     Err(_) => {
@@ -8876,6 +9038,7 @@ async fn kali_tool_recon(cfg: &RunConfig, hosts: &[String], tx: &Sender<String>)
     let total_files: usize = results.iter().map(|r| r.disclosures.len()).sum();
     if total_urls == 0 && total_eps == 0 && total_nuc == 0 && total_files == 0 {
         let _ = tx.send("🛠 tool-recon: no tools available or no output (LLM recon continues)".into()).await;
+        emit_drop_summary(drops, tx).await;
         return String::new();
     }
 
@@ -8965,6 +9128,7 @@ async fn kali_tool_recon(cfg: &RunConfig, hosts: &[String], tx: &Sender<String>)
         block.push_str(&format!("Harvested URLs (showing {} of {total_urls}):\n", urls.len()));
         for u in &urls { block.push_str(&format!("- {u}\n")); }
     }
+    emit_drop_summary(drops, tx).await;
     block
 }
 
@@ -9027,7 +9191,38 @@ async fn agent_tool_round(
     block
 }
 
-async fn enumerate_subdomains(cfg: &RunConfig, tx: &Sender<String>) -> String {
+async fn enumerate_subdomains(
+    cfg: &RunConfig,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+) -> String {
+    let cfg_run = cfg.clone();
+    let cancel_run = cancel.clone();
+    enumerate_subdomains_with(cfg, tx, cancel, drops, true, move |tool, cmd| {
+        let cfg = cfg_run.clone();
+        let cancel = cancel_run.clone();
+        async move {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            recon_tool(&cfg, &tool, &cmd).await
+        }
+    }).await
+}
+
+async fn enumerate_subdomains_with<F, Fut>(
+    cfg: &RunConfig,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+    query_ct: bool,
+    runner: F,
+) -> String
+where
+    F: Fn(String, String) -> Fut + Clone,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let _ = drops;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
     // Which apex(es) are authorized domain-wide?
     let apexes: Vec<String> = cfg.scope.hard.iter().filter_map(|p| {
         let t = p.as_text();
@@ -9047,9 +9242,11 @@ async fn enumerate_subdomains(cfg: &RunConfig, tx: &Sender<String>) -> String {
     // 1) Enumerate via crt.sh (certificate transparency) — unauthenticated HTTP.
     let mut candidates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for apex in &apexes {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
         let _ = tx.send(format!("🔭 enumerating subdomains of *.{apex} (crt.sh + tools)…")).await;
         // crt.sh (certificate transparency) — always available, no tool needed.
         let url = format!("https://crt.sh/?q=%25.{apex}&output=json");
+        if query_ct {
         if let Ok(resp) = client.get(&url).send().await {
             if let Ok(text) = resp.text().await {
                 if let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -9064,13 +9261,15 @@ async fn enumerate_subdomains(cfg: &RunConfig, tx: &Sender<String>) -> String {
                 }
             }
         }
+        }
         // Passive tooling when present (in the Kali sandbox or on the host):
         // subfinder and amass find names CT logs miss. Passive only — no brute.
         for (tool, cmd) in [
             ("subfinder", format!("subfinder -silent -all -d {apex} 2>/dev/null")),
             ("amass", format!("amass enum -passive -norecursive -d {apex} 2>/dev/null")),
         ] {
-            if let Some(out) = recon_tool(cfg, tool, &cmd).await {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
+            if let Some(out) = runner(tool.to_string(), cmd).await {
                 let mut n = 0;
                 for line in out.lines() {
                     let h = line.trim().trim_start_matches("*.").to_lowercase();
@@ -9079,6 +9278,7 @@ async fn enumerate_subdomains(cfg: &RunConfig, tx: &Sender<String>) -> String {
                 if n > 0 { let _ = tx.send(format!("🔭 {tool}: +{n} subdomain(s)")).await; }
             }
         }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
     }
     // Keep only in-scope hosts; drop the seed (already probed).
     let in_scope: Vec<String> = candidates.into_iter()
@@ -9265,6 +9465,11 @@ input/output channels, auth, rate limits, and any exposed config/endpoints. Map 
 /// AI/LLM/agent/MCP engagement: probe → run the AI agents against the live
 /// endpoint → validate → chain → report (OWASP LLM Top 10, MCP risks).
 pub async fn run_ai(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+
     pool.set_progress(tx.clone());
     // Live-endpoint AI agents (skill_* audit agents run in the white-box skills flow).
     let agents: Vec<Agent> = lib.ai.iter().filter(|a| !a.name.starts_with("skill_") && !a.name.starts_with("n8n")).cloned().collect();
@@ -9361,7 +9566,7 @@ pub async fn run_ai(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<
     }
     let _ = tx.send(format!("{} AI candidate(s) — validating", candidates.len())).await;
     let mut findings = validate(Some(&cfg), candidates, pool, VOTE_SYS, effective_vote_n(&cfg), &tx).await;
-    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx).await;
+    let chained = attack_chain(pool, &cfg, &recon, &findings, &lib.chains, &tx, &drops).await;
     findings.extend(chained);
     findings = dedup_findings(findings);
     let findings = refute_pass(findings, pool, effective_vote_n(&cfg), &tx).await;
@@ -9371,6 +9576,11 @@ pub async fn run_ai(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<
 /// White-box Skills/plugin audit: read the skill .md file or a folder of them and
 /// audit with the skill/plugin agents (insecure design, injection surface, secrets).
 pub async fn run_skills_audit(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+    let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
+        Ok(d) => d,
+        Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+
     pool.set_progress(tx.clone());
     let agents: Vec<Agent> = lib.ai.iter().filter(|a| a.name.starts_with("skill_") || a.name.starts_with("n8n")).cloned().collect();
     let path = Path::new(&cfg.target);
@@ -10299,5 +10509,225 @@ mod ops_wiring_tests {
         let s = detect_stack(recon);
         let b = stack_block(recon);
         assert_eq!(s.java, b.contains("identified: Java/JVM"));
+    }
+}
+
+#[cfg(test)]
+mod sec004b_pipeline_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    fn drops_with(tx: tokio::sync::mpsc::Sender<String>, n: usize) -> crate::drop_log::DropLog {
+        let d = crate::drop_log::DropLog::new(tx);
+        for _ in 0..n {
+            d.record(crate::drop_log::DropReason::UnsafeHost);
+        }
+        d
+    }
+
+    #[tokio::test]
+    async fn the_drop_summary_is_emitted_on_the_empty_target_early_return() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let drops = drops_with(tx.clone(), 3);
+        let mut cfg = RunConfig::new("");
+        cfg.target = String::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = kali_tool_recon(&cfg, &[], &tx, &cancel, &drops).await;
+        assert!(out.is_empty());
+        let mut found = false;
+        while let Ok(line) = rx.try_recv() {
+            if line == format!("dropped: {}", drops.count()) { found = true; }
+        }
+        assert!(found, "empty-target exit must emit dropped: N through the shared helper");
+        assert_eq!(drops.count(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_drop_summary_is_emitted_on_the_no_results_early_return() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let drops = drops_with(tx.clone(), 4);
+        let mut cfg = RunConfig::new("https://zero-result.invalid");
+        cfg.sandbox = Some("unused-image".into());
+        cfg.run_id = String::new(); // forces Sandbox::new fail-closed: every recon tool yields None
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = kali_tool_recon(&cfg, &["zero-result.invalid".into()], &tx, &cancel, &drops).await;
+        assert!(out.is_empty());
+        let mut found = false;
+        while let Ok(line) = rx.try_recv() {
+            if line == format!("dropped: {}", drops.count()) { found = true; }
+        }
+        assert!(found, "no-results exit must emit dropped: N through the shared helper");
+        assert_eq!(drops.count(), 4);
+    }
+
+    #[test]
+    fn the_drop_summary_is_emitted_on_every_normal_kali_tool_recon_exit_via_one_helper() {
+        let src = include_str!("pipeline.rs");
+        let start = src.find("async fn kali_tool_recon(").unwrap();
+        let rest = &src[start + 1..];
+        let end = rest.find("\nasync fn ").or_else(|| rest.find("\nconst ")).unwrap_or(rest.len());
+        let body = &src[start..start + 1 + end];
+        let helper_calls = body.matches("emit_drop_summary(drops, tx).await").count();
+        assert_eq!(helper_calls, 4, "empty-target, cancel, no-results, normal exits all route here");
+        assert!(!body.contains("\"dropped: "), "no inline summary outside the helper");
+    }
+
+    #[test]
+    fn every_dispatch_root_constructs_the_run_context_before_any_spawn() {
+        let main_src = include_str!("../../../app/src/main.rs");
+        let tui_src = include_str!("../../../app/src/tui.rs");
+        for root in ["harness::run(", "run_whitebox(", "run_greybox(", "run_container(",
+                     "run_mobile(", "run_host(", "run_ai(", "run_skills_audit(", "run_reactive("] {
+            assert!(main_src.contains(root) || tui_src.contains(root), "dispatcher names {root}");
+        }
+        let roots = [
+            ("pipeline.rs", "pub async fn run("),
+            ("pipeline.rs", "pub async fn run_whitebox("),
+            ("pipeline.rs", "pub async fn run_greybox("),
+            ("pipeline.rs", "pub async fn run_container("),
+            ("pipeline.rs", "pub async fn run_mobile("),
+            ("pipeline.rs", "pub async fn run_host("),
+            ("pipeline.rs", "pub async fn run_ai("),
+            ("pipeline.rs", "pub async fn run_skills_audit("),
+            ("reactive_bridge.rs", "pub async fn run_reactive("),
+        ];
+        let pipe = include_str!("pipeline.rs");
+        let react = include_str!("reactive_bridge.rs");
+        for (file, sig) in roots {
+            let src = if file == "pipeline.rs" { pipe } else { react };
+            let start = src.find(sig).unwrap_or_else(|| panic!("missing root {sig}"));
+            let rest = &src[start + sig.len()..];
+            let end = rest.find("\npub async fn ").or_else(|| rest.find("\npub fn ")).unwrap_or(rest.len());
+            let body = &src[start..start + sig.len() + end];
+            let entry = body.find("run_context_entry(").unwrap_or_else(|| panic!("{sig} lacks run_context_entry"));
+            for spawn in ["Sandbox::new(", "Sandbox::ensure", "recon_tool(", "recon_tool_timed(", ".exec(", ".spawn("] {
+                if let Some(pos) = body.find(spawn) {
+                    assert!(entry < pos, "{sig}: run_context_entry must precede {spawn}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_mobile_static_recon_stops_further_static_steps() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let cfg = RunConfig::new("10.0.0.5");
+        let info = crate::artifact::Info {
+            path: "/tmp/ns-dummy.apk".into(),
+            name: "dummy.apk".into(),
+            size: 1,
+            sha256: "0".repeat(64),
+            platform: crate::artifact::Platform::Android,
+            kind: "apk".into(),
+            warning: None,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(dtx);
+
+        let pre = std::sync::Arc::new(AtomicBool::new(true));
+        let pre_spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = pre_spawns.clone();
+        let block = mobile_static_recon_with(&cfg, &info, &tx, &pre, &drops, move |_tool, _cmd| {
+            let s = s.clone();
+            async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
+        }).await;
+        assert_eq!(pre_spawns.load(Ordering::SeqCst), 0);
+        assert!(block.contains("DETERMINISTIC STATIC PASS"));
+        assert!(!block.contains("--- aapt2:"), "pre-set cancel produced no step output");
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = spawns.clone();
+        let c = cancel.clone();
+        let started = std::time::Instant::now();
+        let block = mobile_static_recon_with(&cfg, &info, &tx, &cancel, &drops, move |_tool, _cmd| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                c.store(true, Ordering::SeqCst);
+                Some("package: com.example".to_string())
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "no further static step spawn after cancel");
+        assert!(block.contains("com.example"));
+        // Caller threading: run_mobile hands its cancel handle through.
+        let src = include_str!("pipeline.rs");
+        assert!(src.contains("mobile_static_recon(&cfg, i, &tx, &cancel_m, &drops).await"));
+        assert!(src.contains("let cancel_m = pool.cancel_handle();"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_enumeration_and_provisioning_stops_further_spawns() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(dtx);
+
+        let mut cfg = RunConfig::new("https://www.example.test");
+        cfg.scope.hard.push(crate::scope::Pattern::Wildcard("example.test".into()));
+
+        // enumerate_subdomains: pre-set flag spawns nothing.
+        let pre = std::sync::Arc::new(AtomicBool::new(true));
+        let pre_spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = pre_spawns.clone();
+        let out = enumerate_subdomains_with(&cfg, &tx, &pre, &drops, false, move |_t, _c| {
+            let s = s.clone();
+            async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
+        }).await;
+        assert!(out.is_empty());
+        assert_eq!(pre_spawns.load(Ordering::SeqCst), 0);
+
+        // mid-flight: first tool spawn sets the flag; no second tool spawn, fast return.
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = spawns.clone();
+        let c = cancel.clone();
+        let started = std::time::Instant::now();
+        let out = enumerate_subdomains_with(&cfg, &tx, &cancel, &drops, false, move |_t, _cmd| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                c.store(true, Ordering::SeqCst);
+                Some("a.example.test".to_string())
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "no amass spawn after mid-flight cancel");
+        assert!(out.is_empty());
+
+        // kali_provision_recon_tools: pre-set flag spawns nothing.
+        let pre_spawns2 = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = pre_spawns2.clone();
+        kali_provision_recon_tools_with(&tx, &pre, &drops, move |_cmd| {
+            let s = s.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::sandbox::ExecResult { code: 0, stdout: String::new(), stderr: String::new(), timed_out: false })
+            }
+        }).await;
+        assert_eq!(pre_spawns2.load(Ordering::SeqCst), 0);
+
+        // mid-flight: first check reports missing tools, flag set => no install spawns.
+        let cancel2 = std::sync::Arc::new(AtomicBool::new(false));
+        let spawns2 = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = spawns2.clone();
+        let c = cancel2.clone();
+        let started = std::time::Instant::now();
+        kali_provision_recon_tools_with(&tx, &cancel2, &drops, move |_cmd| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                c.store(true, Ordering::SeqCst);
+                Ok(crate::sandbox::ExecResult { code: 0, stdout: "subfinder\nhttpx\n".into(), stderr: String::new(), timed_out: false })
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(spawns2.load(Ordering::SeqCst), 1, "no install spawn after mid-flight cancel in provisioning");
     }
 }

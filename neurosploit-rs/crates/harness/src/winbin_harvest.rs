@@ -42,7 +42,28 @@ fn smb_auth(win: &Win) -> String {
 
 /// List `.sys`/`.dll` candidates via `netexec`'s SMB spider (one lightweight
 /// listing call, no files transferred yet).
-async fn list_candidates(cfg: &RunConfig, win: &Win) -> Vec<String> {
+async fn list_candidates(
+    cfg: &RunConfig,
+    win: &Win,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<String> {
+    let cfg = cfg.clone();
+    list_candidates_with(win, cancel, move |tool, cmd, secs| {
+        let cfg = cfg.clone();
+        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
+    }).await
+}
+
+async fn list_candidates_with<F, Fut>(
+    win: &Win,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    runner: F,
+) -> Vec<String>
+where
+    F: Fn(String, String, u64) -> Fut + Clone,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Vec::new(); }
     let host = win.host.trim();
     if host.is_empty() || win.user.trim().is_empty() {
         return Vec::new();
@@ -55,7 +76,7 @@ async fn list_candidates(cfg: &RunConfig, win: &Win) -> Vec<String> {
          STATS_FILE=/tmp/.ns_spider.json 2>&1 || smbclient -L //{} {auth}{domain} -N 2>&1",
         sq(host), sq(host)
     );
-    let spider_out = crate::pipeline::recon_tool_timed(cfg, "netexec", &cmd, 120).await.unwrap_or_default();
+    let spider_out = runner("netexec".to_string(), cmd, 120).await.unwrap_or_default();
     let mut results: Vec<String> = spider_out.lines()
         .filter(|l| {
             let lo = l.to_ascii_lowercase();
@@ -68,6 +89,7 @@ async fn list_candidates(cfg: &RunConfig, win: &Win) -> Vec<String> {
     // Fallback: when spider_plus yields nothing, probe known directories via smbclient.
     if results.is_empty() {
         for dir in CANDIDATE_DIRS {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
             let (share, pattern) = dir.splitn(2, '\\').collect::<Vec<_>>()
                 .split_first()
                 .map(|(s, r)| (*s, r.join("\\")))
@@ -77,7 +99,7 @@ async fn list_candidates(cfg: &RunConfig, win: &Win) -> Vec<String> {
                 sq(&format!("{host}/{share}")),
                 sq(&format!("ls \"{pattern}\"")),
             );
-            if let Some(ls_out) = crate::pipeline::recon_tool_timed(cfg, "smbclient", &ls_cmd, 30).await {
+            if let Some(ls_out) = runner("smbclient".to_string(), ls_cmd, 30).await {
                 for l in ls_out.lines() {
                     let lo = l.to_ascii_lowercase().trim().to_string();
                     if (lo.ends_with(".sys") || lo.ends_with(".dll")) && !lo.contains("microsoft") {
@@ -97,7 +119,32 @@ async fn list_candidates(cfg: &RunConfig, win: &Win) -> Vec<String> {
 }
 
 /// Pull one remote file to `dest` over SMB. Returns `true` on success.
-async fn fetch_one(cfg: &RunConfig, win: &Win, remote_path: &str, dest: &Path) -> bool {
+async fn fetch_one(
+    cfg: &RunConfig,
+    win: &Win,
+    remote_path: &str,
+    dest: &Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> bool {
+    let cfg = cfg.clone();
+    fetch_one_with(win, remote_path, dest, cancel, move |tool, cmd, secs| {
+        let cfg = cfg.clone();
+        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
+    }).await
+}
+
+async fn fetch_one_with<F, Fut>(
+    win: &Win,
+    remote_path: &str,
+    dest: &Path,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    runner: F,
+) -> bool
+where
+    F: Fn(String, String, u64) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return false; }
     let host = win.host.trim();
     let auth = smb_auth(win);
     let domain = if win.domain.trim().is_empty() { String::new() } else { format!(" -d {}", sq(&win.domain)) };
@@ -109,8 +156,7 @@ async fn fetch_one(cfg: &RunConfig, win: &Win, remote_path: &str, dest: &Path) -
         sq(&format!("{host}/{share}")),
         sq(&format!("get \"{rest}\" \"{}\"", dest.display()))
     );
-    crate::pipeline::recon_tool_timed(cfg, "smbclient", &cmd, 60)
-        .await
+    runner("smbclient".to_string(), cmd, 60).await
         .map(|o| dest.is_file() && !o.to_ascii_lowercase().contains("no such file"))
         .unwrap_or(false)
 }
@@ -118,9 +164,37 @@ async fn fetch_one(cfg: &RunConfig, win: &Win, remote_path: &str, dest: &Path) -
 /// Harvest a bounded set of candidate binaries from an authorized Windows host
 /// and run each through the deep native-binary pass. Returns the combined
 /// recon block; empty when nothing was reachable.
-pub async fn harvest_and_analyze(cfg: &RunConfig, win: &Win, work_dir: &Path, tx: &Sender<String>) -> String {
+pub async fn harvest_and_analyze(
+    cfg: &RunConfig,
+    win: &Win,
+    work_dir: &Path,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+) -> String {
+    let cfg_run = cfg.clone();
+    harvest_and_analyze_with(cfg, win, work_dir, tx, cancel, drops, move |tool, cmd, secs| {
+        let cfg = cfg_run.clone();
+        async move { crate::pipeline::recon_tool_timed(&cfg, &tool, &cmd, secs).await }
+    }).await
+}
+
+async fn harvest_and_analyze_with<F, Fut>(
+    cfg: &RunConfig,
+    win: &Win,
+    work_dir: &Path,
+    tx: &Sender<String>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: &crate::drop_log::DropLog,
+    runner: F,
+) -> String
+where
+    F: Fn(String, String, u64) -> Fut + Clone,
+    Fut: std::future::Future<Output = Option<String>>,
+{
     let _ = tx.send(format!("🪟 binary harvest: listing driver/service candidates on {} over SMB…", win.host)).await;
-    let candidates = list_candidates(cfg, win).await;
+    let candidates = list_candidates_with(win, cancel, runner.clone()).await;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return String::new(); }
     if candidates.is_empty() {
         let _ = tx.send("🪟 binary harvest: nothing reachable or no non-Microsoft .sys/.dll found — skipped".into()).await;
         return String::new();
@@ -136,9 +210,10 @@ pub async fn harvest_and_analyze(cfg: &RunConfig, win: &Win, work_dir: &Path, tx
     );
     let mut fetched = 0usize;
     for remote in &candidates {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
         let name = remote.rsplit(['\\', '/']).next().unwrap_or(remote).to_string();
         let local = dest_dir.join(crate::artifact::sanitize_name(&name));
-        if !fetch_one(cfg, win, remote, &local).await {
+        if !fetch_one_with(win, remote, &local, cancel, runner.clone()).await {
             block.push_str(&format!("- {remote}: could not fetch — skipped\n"));
             continue;
         }
@@ -151,7 +226,7 @@ pub async fn harvest_and_analyze(cfg: &RunConfig, win: &Win, work_dir: &Path, tx
             }
         };
         block.push_str(&format!("\n--- {remote} (sha256 {}, {} bytes, {})\n", info.sha256, info.size, info.kind));
-        let (deep, ran, skipped) = crate::re_tools::deep_native_pass(cfg, &info.path, &dest_dir.join(format!("re_{name}"))).await;
+        let (deep, ran, skipped) = crate::re_tools::deep_native_pass(cfg, &info.path, &dest_dir.join(format!("re_{name}")), cancel, drops).await;
         block.push_str(&deep);
         if ran == 0 && !skipped.is_empty() {
             block.push_str(&format!("(no analysis tool produced output: {})\n", skipped.join("; ")));
@@ -185,7 +260,51 @@ mod tests {
     #[tokio::test]
     async fn a_credential_with_no_host_lists_nothing() {
         let w = Win { host: String::new(), user: "admin".into(), ..Default::default() };
-        assert!(list_candidates(&cfg(), &w).await.is_empty());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(list_candidates(&cfg(), &w, &cancel).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_winbin_harvest_stops_further_fetches() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let w = Win { host: "10.0.0.5".into(), user: "admin".into(), password: "S3cr3t".into(), ..Default::default() };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let d = std::env::temp_dir().join(format!("ns-winharvest-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(dtx);
+
+        let pre = std::sync::Arc::new(AtomicBool::new(true));
+        let pre_spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = pre_spawns.clone();
+        let out = harvest_and_analyze_with(&cfg(), &w, &d, &tx, &pre, &drops, move |_t, _c, _secs| {
+            let s = s.clone();
+            async move { s.fetch_add(1, Ordering::SeqCst); Some(String::new()) }
+        }).await;
+        assert!(out.is_empty());
+        assert_eq!(pre_spawns.load(Ordering::SeqCst), 0);
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let s = spawns.clone();
+        let c = cancel.clone();
+        let started = std::time::Instant::now();
+        let out = harvest_and_analyze_with(&cfg(), &w, &d, &tx, &cancel, &drops, move |tool, _cmd, _secs| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                if tool == "netexec" {
+                    return Some("C$\\Windows\\System32\\drivers\\a.sys\nC$\\Windows\\System32\\drivers\\b.sys\n".to_string());
+                }
+                c.store(true, Ordering::SeqCst);
+                None
+            }
+        }).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(spawns.load(Ordering::SeqCst), 2, "one listing + one fetch, no further fetch after cancel");
+        assert!(out.contains("a.sys"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test]
@@ -193,7 +312,10 @@ mod tests {
         let w = Win { host: String::new(), ..Default::default() };
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let d = std::env::temp_dir().join(format!("ns-winharvest-{}", std::process::id()));
-        assert!(harvest_and_analyze(&cfg(), &w, &d, &tx).await.is_empty());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (dtx, _drx) = tokio::sync::mpsc::channel(8);
+        let drops = crate::drop_log::DropLog::new(dtx);
+        assert!(harvest_and_analyze(&cfg(), &w, &d, &tx, &cancel, &drops).await.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
