@@ -1955,6 +1955,16 @@ async fn main() -> anyhow::Result<()> {
 pub(crate) fn now_ts_pub() -> u64 { now_ts() }
 pub(crate) fn sanitize_pub(s: &str) -> String { sanitize(s) }
 #[cfg(test)]
+pub(crate) fn unique_test_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        harness::types::RunId::generate(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+#[cfg(test)]
 pub(crate) fn write_status_pub(workdir: &Path, state: &str, extra: &str) { let _ = write_status_checked(workdir, state, extra); }
 
 pub(crate) fn denial_persist_failure(code: &str, err: &impl std::fmt::Display) -> String {

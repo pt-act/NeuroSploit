@@ -3602,12 +3602,7 @@ mod nl_tests {
 #[cfg(test)]
 pub(crate) fn verify_sec004b_repl_denial() {
     let code = "DENY_TARGET_OUTSIDE_GRANT: target has no host";
-    let temp_root = std::env::temp_dir().join(format!(
-        "ns-sec004b-repl-{}-{}",
-        std::process::id(),
-        crate::now_ts_pub(),
-    ));
-    std::fs::create_dir_all(&temp_root).unwrap();
+    let temp_root = crate::unique_test_dir("ns-sec004b-repl");
 
     // Foreground denied result: refusal printed, no history/record/report, no spawn.
     let fg_dir = temp_root.join("fg");
@@ -3798,12 +3793,7 @@ fn spawn_test_active(
 #[cfg(test)]
 pub(crate) async fn verify_sec004b_repl_exit_ownership() {
     let code = "DENY_TARGET_OUTSIDE_GRANT: target has no host";
-    let root = std::env::temp_dir().join(format!(
-        "ns-sec004b-repl-exit-{}-{}",
-        std::process::id(),
-        crate::now_ts_pub(),
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::unique_test_dir("ns-sec004b-repl-exit");
     for kind in [SessionExitKind::SlashQuit, SessionExitKind::CtrlCQuit, SessionExitKind::Eof] {
         let tag = format!("{kind:?}");
 
