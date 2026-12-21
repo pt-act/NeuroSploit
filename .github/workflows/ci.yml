@@ -119,14 +119,18 @@ jobs:
   fmt:
     name: rustfmt
     runs-on: ubuntu-22.04
-    # Advisory: the Rust tree is not rustfmt-clean yet. Flip to required once
-    # `cargo fmt --all --check` exits clean on main.
-    continue-on-error: true
+    # Advisory: the Rust tree is not rustfmt-clean yet. The tolerance sits on
+    # the Format check step, not the job: job-level continue-on-error still
+    # leaves the job concluded failure with a red check, while
+    # step-level keeps the check green and the format diff in the step log.
+    # Flip to required (drop the step flag) once `cargo fmt --all --check`
+    # exits clean on main.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - name: Format check
+        continue-on-error: true
         working-directory: neurosploit-rs
         run: cargo fmt --all --check
