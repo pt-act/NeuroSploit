@@ -15,7 +15,7 @@ use crate::sandbox::{
     ExecLease, ExecResult, PipeEnd, Sandbox, SandboxConfig, StageStdin, StderrMode, StreamedExec,
     CANCEL_TICK,
 };
-use crate::spawn_guard::{kill_group, spawn_guarded, SpawnGuard};
+use crate::spawn_guard::{kill_group, spawn_guarded, sweep_group, SpawnGuard};
 use crate::types::RunConfig;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -605,10 +605,14 @@ async fn host_pipe(
                 match tokio::time::timeout(Duration::from_secs(1), &mut h).await {
                     Ok(_) => {}
                     Err(_) => {
-                        if let Some(pgid) = guards.get(idx).and_then(|g| g.pgid()) {
+                        let pgid = guards.get(idx).and_then(|g| g.pgid());
+                        if let Some(pgid) = pgid {
                             kill_group(pgid);
                         }
                         let _ = tokio::time::timeout(Duration::from_secs(1), &mut h).await;
+                        if let Some(pgid) = pgid {
+                            sweep_group(pgid).await;
+                        }
                     }
                 }
             }
@@ -641,8 +645,13 @@ async fn host_pipe(
                     kill_group(pgid);
                 }
             }
+            let mut idx = 0usize;
             for mut h in handles.into_iter().chain(std::iter::once(last_handle)) {
                 let _ = tokio::time::timeout(Duration::from_secs(1), &mut h).await;
+                if let Some(pgid) = guards.get(idx).and_then(|g| g.pgid()) {
+                    sweep_group(pgid).await;
+                }
+                idx += 1;
             }
             for g in guards.iter_mut() {
                 g.disarm();

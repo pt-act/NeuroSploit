@@ -34,7 +34,7 @@ use crate::drop_log::{DropLog, DropReason};
 use crate::exec_boundary::{
     is_exec_wrapper_basename, is_shell_basename, safe_program, safe_program_path,
 };
-use crate::spawn_guard::{kill_group, spawn_guarded, SandboxCleanup, SpawnGuard};
+use crate::spawn_guard::{kill_group, spawn_guarded, sweep_group, SandboxCleanup, SpawnGuard};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -899,11 +899,15 @@ async fn wait_client(
 /// + barrier + checked recycle) while the lease is still held, and only then
 /// release the lease (when the moved Arc token drops).
 async fn terminate_guard(guard: &mut SpawnGuard) -> Result<(), String> {
-    if let Some(pgid) = guard.pgid() {
+    let pgid = guard.pgid();
+    if let Some(pgid) = pgid {
         kill_group(pgid);
     }
     if let Some(mut child) = guard.take_child() {
         let _ = tokio::time::timeout(crate::spawn_guard::REAP_WAIT, child.wait()).await;
+    }
+    if let Some(pgid) = pgid {
+        sweep_group(pgid).await;
     }
     let cleanup = guard.take_sandbox();
     guard.disarm();
@@ -1929,6 +1933,56 @@ mod lifecycle_tests {
         assert!(pid_gone(pid), "client pid {pid} must be killed and reaped (ESRCH)");
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!marker.exists(), "grandchild marker must be absent after group kill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_sweep_kills_a_member_that_outlives_the_reaped_leader() {
+        let dir = std::env::temp_dir().join(format!("ns-sweep-{}", crate::types::RunId::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpid_file = dir.join("gpid");
+        let marker = dir.join("marker");
+        let script = format!(
+            "import subprocess\np=subprocess.Popen(['python3','-c',\"import time;time.sleep(0.4);open('{mk}','w').write('x')\"])\nopen({gp:?},'w').write(str(p.pid))\n",
+            gp = gpid_file.display().to_string(),
+            mk = marker.display().to_string().replace('\\', "\\\\").replace('\'', "\\'")
+        );
+        let mut cmd = tokio::process::Command::new("python3");
+        cmd.args(["-c", script.as_str()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut guard = crate::spawn_guard::spawn_guarded(&mut cmd).unwrap();
+        drop(cmd);
+        let gpid = {
+            let wait_gpid = async {
+                loop {
+                    if let Ok(s) = std::fs::read_to_string(&gpid_file) {
+                        if let Ok(p) = s.trim().parse::<i32>() {
+                            break p;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait_gpid)
+                .await
+                .unwrap()
+        };
+        // Leader exits on its own after spawning; reaping it and sweeping the
+        // group must kill the surviving member (the late-fork coverage path).
+        assert!(guard.wait_reap().await.is_some(), "leader must exit and be reaped");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if pid_gone(gpid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(pid_gone(gpid), "grandchild pid {gpid} must be killed by the group sweep");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!marker.exists(), "swept descendant must not write its marker");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
