@@ -39,6 +39,47 @@ pub(crate) fn kill_group(pgid: i32) {
     let _ = pgid;
 }
 
+const GROUP_SWEEP_BUDGET: Duration = Duration::from_millis(200);
+const GROUP_SWEEP_TICK: Duration = Duration::from_millis(5);
+
+#[cfg(unix)]
+fn group_has_members(pgid: i32) -> bool {
+    if unsafe { libc::kill(-pgid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Re-signal a process group after its leader has been reaped.
+///
+/// XNU's `fork()` keeps going with a pending `SIGKILL` and only links the child
+/// into the parent's group inside `forkproc()`, after the pid is chosen. A
+/// descendant forked while `kill_group` snapshots membership can therefore join
+/// the group after the signal. Once the leader is reaped all of its forks have
+/// linked, so a follow-up kill reaches those late arrivals; the short bounded
+/// loop also covers descendants that were mid-fork themselves.
+pub(crate) async fn sweep_group(pgid: i32) {
+    #[cfg(unix)]
+    {
+        kill_group(pgid);
+        let deadline = tokio::time::Instant::now() + GROUP_SWEEP_BUDGET;
+        loop {
+            if !group_has_members(pgid) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(GROUP_SWEEP_TICK).await;
+            kill_group(pgid);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
 type ReapFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
 
 fn reaper_sender() -> Option<&'static tokio::sync::mpsc::Sender<ReapFuture>> {
@@ -81,8 +122,11 @@ fn hand_off(job: ReapFuture) {
 }
 
 /// Bounded reap used by the reaper task; ignores errors.
-pub(crate) async fn reap_child_bounded(child: Child) {
+pub(crate) async fn reap_child_bounded(child: Child, pgid: Option<i32>) {
     let _ = tokio::time::timeout(REAP_WAIT, reap_child(child)).await;
+    if let Some(pgid) = pgid {
+        sweep_group(pgid).await;
+    }
 }
 
 /// Cleanup continuation run by the reaper when a sandbox guard is dropped.
@@ -144,10 +188,16 @@ impl SpawnGuard {
     }
 
     pub(crate) async fn wait_reap(&mut self) -> Option<std::process::ExitStatus> {
-        let child = self.child.as_mut()?;
-        let wait = tokio::time::timeout(REAP_WAIT, child.wait());
-        match wait.await {
+        let pgid = self.pgid;
+        let wait = {
+            let child = self.child.as_mut()?;
+            tokio::time::timeout(REAP_WAIT, child.wait()).await
+        };
+        match wait {
             Ok(Ok(status)) => {
+                if let Some(pgid) = pgid {
+                    sweep_group(pgid).await;
+                }
                 self.completed = true;
                 Some(status)
             }
@@ -161,7 +211,8 @@ impl Drop for SpawnGuard {
         if self.completed {
             return;
         }
-        if let Some(pgid) = self.pgid {
+        let pgid = self.pgid;
+        if let Some(pgid) = pgid {
             kill_group(pgid);
         }
         if let Some(mut child) = self.child.take() {
@@ -170,20 +221,28 @@ impl Drop for SpawnGuard {
             if let Some(cleanup) = self.sandbox.take() {
                 let job: ReapFuture = Box::pin(async move {
                     if let Some(c) = child.take() {
-                        reap_child_bounded(c).await;
+                        reap_child_bounded(c, pgid).await;
                     }
                     let _ = cleanup.sandbox.run_dropped_cleanup(cleanup.lease).await;
                 });
                 hand_off(job);
             } else if let Some(child) = child.take() {
                 let job: ReapFuture = Box::pin(async move {
-                    reap_child_bounded(child).await;
+                    reap_child_bounded(child, pgid).await;
                 });
                 hand_off(job);
             }
         } else if let Some(cleanup) = self.sandbox.take() {
             let job: ReapFuture = Box::pin(async move {
+                if let Some(pgid) = pgid {
+                    sweep_group(pgid).await;
+                }
                 let _ = cleanup.sandbox.run_dropped_cleanup(cleanup.lease).await;
+            });
+            hand_off(job);
+        } else if let Some(pgid) = pgid {
+            let job: ReapFuture = Box::pin(async move {
+                sweep_group(pgid).await;
             });
             hand_off(job);
         }
