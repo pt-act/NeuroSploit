@@ -3,17 +3,8 @@ use harness::RunOutput;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
 fn temp_dir(tag: &str) -> PathBuf {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "ns-sec004b-{tag}-{}-{}-{n}",
-        std::process::id(),
-        now_ts(),
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    crate::unique_test_dir(&format!("ns-sec004b-{tag}"))
 }
 
 fn denied_out(target: &str, workdir: &Path, code: &str) -> RunOutput {

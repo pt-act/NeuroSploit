@@ -581,12 +581,7 @@ fn completed_task(
 #[cfg(test)]
 pub(crate) fn verify_sec004b_tui_error_ordering() {
     let code = "DENY_TARGET_OUTSIDE_GRANT: target has no host";
-    let root = std::env::temp_dir().join(format!(
-        "ns-sec004b-tui-err-{}-{}",
-        std::process::id(),
-        crate::now_ts_pub(),
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::unique_test_dir("ns-sec004b-tui-err");
 
     // Completed denied task + each pre-restore terminal failure separately.
     for inject in ["draw", "poll", "read"] {
@@ -746,12 +741,7 @@ pub(crate) fn verify_sec004b_tui_error_ordering() {
 #[cfg(test)]
 pub(crate) fn verify_sec004b_tui_denial() {
     let code = "DENY_TARGET_OUTSIDE_GRANT: target has no host";
-    let dir = std::env::temp_dir().join(format!(
-        "ns-sec004b-tui-{}-{}",
-        std::process::id(),
-        crate::now_ts_pub(),
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::unique_test_dir("ns-sec004b-tui");
     std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
     let out = harness::RunOutput {
         target: "http://".into(),
