@@ -1311,6 +1311,58 @@ function buildScopeYaml(scope) {
   return lines.join('\n') + '\n';
 }
 
+function err400(msg) { return Object.assign(new Error(msg), { status: 400 }); }
+
+// SEC-002 (C5): generated launch files live in a per-server mkdtemp dir (0700
+// by construction), written 0600, and are removed when the job closes.
+// Lazy init keeps startServer synchronous; repeated startServer calls within
+// one module load reuse the same dir.
+let TEMP_DIR = null;
+function tempMaterialDir() {
+  if (!TEMP_DIR) TEMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'neurosploit-web-'));
+  return TEMP_DIR;
+}
+process.on('exit', () => {
+  if (TEMP_DIR) { try { fs.rmSync(TEMP_DIR, { recursive: true, force: true }); } catch { /* best-effort */ } }
+});
+
+/// Remove exactly the three names this server generates for one job. Never a
+/// user-supplied creds/collection file — those live outside TEMP_DIR.
+async function cleanupJobTemp(jobId) {
+  if (!TEMP_DIR) return;
+  await Promise.all([
+    fsp.rm(path.join(TEMP_DIR, `${jobId}.creds.yaml`), { force: true }),
+    fsp.rm(path.join(TEMP_DIR, `${jobId}.collection.json`), { force: true }),
+    fsp.rm(path.join(TEMP_DIR, `${jobId}.scope.yaml`), { force: true }),
+  ]).catch(() => {});
+}
+
+// SEC-002 (C4): client-supplied file paths must resolve inside ROOT or one of
+// the NEUROSPLOIT_WEB_PATH_ROOT roots — same class as resolveUploadedArtifact.
+// Roots are realpath'd once per module load; __resetConfineRoots is the seam
+// for unit tests that flip the env within one load.
+let CONFINE_ROOTS = null;
+function confineRoots() {
+  if (CONFINE_ROOTS) return CONFINE_ROOTS;
+  const raw = (process.env.NEUROSPLOIT_WEB_PATH_ROOT || '').split(path.delimiter).filter(Boolean);
+  const roots = [];
+  for (const r of [ROOT, ...raw]) {
+    try { roots.push(fs.realpathSync(r)); }
+    catch { if (r !== ROOT) console.warn(`NEUROSPLOIT_WEB_PATH_ROOT: skipping missing root ${r}`); }
+  }
+  return (CONFINE_ROOTS = roots);
+}
+function __resetConfineRoots() { CONFINE_ROOTS = null; }
+
+async function confinePath(p, field) {
+  // typeof string + length cap (C3) already applied. Relative paths resolve
+  // against ROOT — never the server process's cwd.
+  let real; try { real = await fsp.realpath(path.resolve(ROOT, p)); } catch { throw err400(`${field}: file not found`); }
+  if (!confineRoots().some((r) => real.startsWith(r + path.sep))) throw err400(`${field}: must be inside the project root or NEUROSPLOIT_WEB_PATH_ROOT`);
+  if (!(await fsp.stat(real)).isFile()) throw err400(`${field}: not a file`);
+  return real;
+}
+
 // Only materialize a scope file when the operator actually set a hard boundary
 // through the form — otherwise the run keeps its normal target+flags behaviour.
 async function materializeScope(body, jobId) {
@@ -1318,20 +1370,16 @@ async function materializeScope(body, jobId) {
   if (!scope) return undefined;
   const hard = (Array.isArray(scope.hard) ? scope.hard : String(scope.hard || '').split(/[\n,;]+/)).map((x) => String(x).trim()).filter(Boolean);
   if (!hard.length) return undefined; // no boundary set — nothing to enforce beyond flags
-  const dir = path.join(os.tmpdir(), 'neurosploit-web');
-  await fsp.mkdir(dir, { recursive: true });
-  const file = path.join(dir, `${jobId}.scope.yaml`);
-  await fsp.writeFile(file, buildScopeYaml(scope));
+  const file = path.join(tempMaterialDir(), `${jobId}.scope.yaml`);
+  await fsp.writeFile(file, buildScopeYaml(scope), { mode: 0o600 });
   return file;
 }
 
 async function materializeCreds(body, jobId) {
-  if (body.creds) return body.creds; // explicit file path on disk wins
+  if (body.creds) return confinePath(body.creds, 'creds'); // explicit file path on disk wins
   if (!body.auth && !(body.roles || []).length) return undefined;
-  const dir = path.join(os.tmpdir(), 'neurosploit-web');
-  await fsp.mkdir(dir, { recursive: true });
-  const file = path.join(dir, `${jobId}.creds.yaml`);
-  await fsp.writeFile(file, buildCredsYaml(body));
+  const file = path.join(tempMaterialDir(), `${jobId}.creds.yaml`);
+  await fsp.writeFile(file, buildCredsYaml(body), { mode: 0o600 });
   return file;
 }
 
@@ -1340,12 +1388,10 @@ async function materializeCreds(body, jobId) {
 // (collectionPath). Uploaded content is written to a temp file so the CLI's
 // --collection flag can read it.
 async function materializeCollection(body, jobId) {
-  if (body.collectionPath) return body.collectionPath; // path on disk wins
+  if (body.collectionPath) return confinePath(body.collectionPath, 'collectionPath'); // path on disk wins
   if (!body.collectionData) return undefined;
-  const dir = path.join(os.tmpdir(), 'neurosploit-web');
-  await fsp.mkdir(dir, { recursive: true });
-  const file = path.join(dir, `${jobId}.collection.json`);
-  await fsp.writeFile(file, body.collectionData);
+  const file = path.join(tempMaterialDir(), `${jobId}.collection.json`);
+  await fsp.writeFile(file, body.collectionData, { mode: 0o600 });
   return file;
 }
 
@@ -2836,6 +2882,131 @@ function replBlockers(extra, mode) {
     .map(([key]) => key);
 }
 
+// ---------------------------------------------------------------------------
+// SEC-002 launch validation — one pass over the launch body at the HTTP
+// boundary (C1 mode allowlist + rawArgs shape, C2 positional guard, C3
+// field-enumerated scalar/array/numeric guards). Runs in POST /api/exploit
+// before dedupe/idempotency and before either launch path consumes the body;
+// it normalizes in place (trimmed strings, coerced numerics) so buildArgs and
+// buildReplScript assemble argv and script lines from guaranteed-safe values.
+// It must NOT move into startJob/buildArgs: contLaunch calls both directly
+// and must keep working.
+// ---------------------------------------------------------------------------
+const NUMERIC_FIELDS = ['votes', 'chainDepth', 'recon', 'maxAgents', 'tokenLimit', 'samplePerRoute', 'deepTestLimit'];
+const STRING_CAPS = {
+  target: 2048, repo: 2048, artifactPath: 2048, creds: 2048, collectionPath: 2048,
+  focus: 16384, objective: 16384, name: 256,
+  capability: 2048,
+  platform: 256, environment: 256, policyProfile: 256, transport: 256,
+  oobDomain: 256, oobHttp: 256, oobDns: 256, sms: 256, typesafe: 256,
+  intercept: 256, sandbox: 256, budget: 256, order: 256, autonomy: 256,
+  c2Authorization: 256, mcpProfile: 256,
+  cloudLabel: 256, cloudProfile: 256, cloudRegion: 256, cloudSubscription: 256, cloudTenant: 256, cloudProject: 256,
+};
+// Fields that are always arrays of strings (list items share the scalar cap).
+const LIST_FIELDS = { models: 256, agents: 256, compliance: 256, inScope: 2048 };
+// Fields the form may send as a string or a list.
+const STRING_OR_LIST_FIELDS = { outOfScope: 4096, classes: 4096 };
+// Values that land at argv[2] — C2 rejects a leading '-' there.
+const POSITIONAL_FIELDS = ['target', 'repo', 'artifactPath'];
+const CONTROL_CHARS = /[\r\n\0]/;
+
+function guardString(v, field, cap) {
+  if (typeof v !== 'string') throw err400(`${field}: must be a string`);
+  const s = v.trim();
+  if (CONTROL_CHARS.test(s)) throw err400(`${field}: must not contain CR, LF or NUL`);
+  if (s.length > cap) throw err400(`${field}: too long (max ${cap})`);
+  return s;
+}
+
+function guardStringList(v, field, cap) {
+  if (!Array.isArray(v)) throw err400(`${field}: must be an array of strings`);
+  if (v.length > 64) throw err400(`${field}: too many items (max 64)`);
+  return v.map((x) => guardString(x, field, cap));
+}
+
+// Numeric coercion (C3(b)): every numeric the server interpolates into an argv
+// flag value or a REPL /command line accepts only a number or a non-empty
+// trimmed string, and must coerce to a finite number. Rejects arrays, booleans,
+// empty strings, "Infinity", "1\r\n/quit". The finite number replaces the raw
+// value in place.
+function coerceNumeric(v, field) {
+  const bad = () => err400(`${field}: must be a finite number`);
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) throw bad();
+    return v;
+  }
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!t) throw bad();
+    const n = Number(t);
+    if (!Number.isFinite(n)) throw bad();
+    return n;
+  }
+  throw bad();
+}
+
+function validateLaunch(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw err400('body: must be a JSON object');
+
+  // C1 — mode allowlist at the HTTP boundary. Exact string match: no coercion,
+  // no case-folding. Absent mode behaves as 'run' downstream.
+  const mode = body.mode === undefined || body.mode === null ? 'run' : body.mode;
+  if (mode === 'pr') {
+    const raw = body.rawArgs;
+    const shapeOk = Array.isArray(raw) && raw.length === 3
+      && raw.every((x) => typeof x === 'string')
+      && raw[0] === 'pr'
+      && /^[\w.-]+\/[\w.-]+$/.test(raw[1])
+      && raw[1].split('/').every((seg) => seg !== '.' && seg !== '..')
+      && /^[1-9][0-9]*$/.test(raw[2])
+      && raw.every((x) => !x.startsWith('-'));
+    if (!shapeOk) throw err400('invalid pr request');
+  } else if (ALL_MODES.includes(mode)) {
+    if (body.rawArgs !== undefined && body.rawArgs !== null) throw err400('rawArgs is only accepted for mode pr');
+  } else {
+    throw err400('unsupported mode');
+  }
+
+  // C3(a) — guarded scalars: string type, trimmed, no CR/LF/NUL, length cap.
+  for (const [field, cap] of Object.entries(STRING_CAPS)) {
+    if (body[field] !== undefined && body[field] !== null) body[field] = guardString(body[field], field, cap);
+  }
+  // C3(a) lists — arrays of strings, 64 items max, same per-item guard.
+  for (const [field, cap] of Object.entries(LIST_FIELDS)) {
+    if (body[field] !== undefined && body[field] !== null) body[field] = guardStringList(body[field], field, cap);
+  }
+  // C3(a) string-or-list fields.
+  for (const [field, cap] of Object.entries(STRING_OR_LIST_FIELDS)) {
+    if (body[field] !== undefined && body[field] !== null) {
+      body[field] = Array.isArray(body[field]) ? guardStringList(body[field], field, cap) : guardString(body[field], field, cap);
+    }
+  }
+  // C2 — positional guard: the fields that land at argv[2] may not be a flag.
+  for (const field of POSITIONAL_FIELDS) {
+    if (body[field] !== undefined && body[field] !== null && body[field].startsWith('-')) {
+      throw err400(`${field}: must not start with -`);
+    }
+  }
+  // C3(b) — numeric coercion, in place.
+  for (const field of NUMERIC_FIELDS) {
+    if (body[field] !== undefined && body[field] !== null) body[field] = coerceNumeric(body[field], field);
+  }
+  // C3(c) — checkpoints enum (interpolated via String() into argv).
+  if (body.checkpoints !== undefined && body.checkpoints !== null && !['off', 'record', 'enforce'].includes(body.checkpoints)) {
+    throw err400('checkpoints: must be one of off, record, enforce');
+  }
+  // Top-level decisionBackend rides into authArgs as --decision-backend.
+  if (body.decisionBackend !== undefined && body.decisionBackend !== null && !['typesafe', 'laya'].includes(body.decisionBackend)) {
+    throw err400('decisionBackend: must be one of typesafe, laya');
+  }
+  // Type enforcement for the remaining typed fields — a bad type is a 400
+  // naming the field, never a crash on the materialize/iteration paths.
+  if (body.auth !== undefined && body.auth !== null && typeof body.auth !== 'string') throw err400('auth: must be a string');
+  if (body.roles !== undefined && body.roles !== null && !Array.isArray(body.roles)) throw err400('roles: must be an array');
+  if (body.collectionData !== undefined && body.collectionData !== null && typeof body.collectionData !== 'string') throw err400('collectionData: must be a string');
+}
+
 function buildArgs(body) {
   const mode = body.mode || 'run';
   const args = [mode];
@@ -2941,63 +3112,74 @@ function buildArgs(body) {
 async function startJob(body) {
   if (!BIN) throw new Error('neurosploit binary not found — run `cargo build --release` in neurosploit-rs/');
   const id = crypto.randomUUID();
-  const credsPath = await materializeCreds(body, id);
-  const scopePath = await materializeScope(body, id);
-  const collectionPath = await materializeCollection(body, id);
-  // Mobile/binary: only a file this console received is analysed, never an
-  // arbitrary path on the server.
-  const artifactPath = body.mode === 'mobile' ? await resolveUploadedArtifact(body.artifactPath) : undefined;
-  const cloudProv = body.mode === 'cloud' ? normCloudProvider(body.cloudProvider || body.target) : body.cloudProvider;
-  const args = Array.isArray(body.rawArgs) ? body.rawArgs.map(String) : buildArgs({ ...body, creds: credsPath, scopePath, collectionPath, artifactPath, cloudProvider: cloudProv });
-  const jobTarget = body.mode === 'mobile' ? path.basename(artifactPath)
-    : body.mode === 'cloud' ? `cloud:${cloudProv}`
-    : (body.repo || body.target || '');
-  const job = new Job(id, BIN, args, jobTarget, body.name || '');
-  job.pinnedAgents = body.agents || [];
-  job.projectId = body.projectId || null;
-  job.dupKey = `${body.mode || 'run'} ${body.target || body.repo || body.artifactPath || ''}`;
-  jobs.set(id, job);
+  try {
+    const credsPath = await materializeCreds(body, id);
+    const scopePath = await materializeScope(body, id);
+    const collectionPath = await materializeCollection(body, id);
+    // Mobile/binary: only a file this console received is analysed, never an
+    // arbitrary path on the server.
+    const artifactPath = body.mode === 'mobile' ? await resolveUploadedArtifact(body.artifactPath) : undefined;
+    const cloudProv = body.mode === 'cloud' ? normCloudProvider(body.cloudProvider || body.target) : body.cloudProvider;
+    const args = Array.isArray(body.rawArgs) ? body.rawArgs.map(String) : buildArgs({ ...body, creds: credsPath, scopePath, collectionPath, artifactPath, cloudProvider: cloudProv });
+    const jobTarget = body.mode === 'mobile' ? path.basename(artifactPath)
+      : body.mode === 'cloud' ? `cloud:${cloudProv}`
+      : (body.repo || body.target || '');
+    const job = new Job(id, BIN, args, jobTarget, body.name || '');
+    job.pinnedAgents = body.agents || [];
+    job.projectId = body.projectId || null;
+    job.dupKey = `${body.mode || 'run'} ${body.target || body.repo || body.artifactPath || ''}`;
+    jobs.set(id, job);
 
-  const cloudEnv = cloudProv ? await cloudEnvOverrides(cloudProv) : {};
-  const child = spawn(BIN, args, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...cloudEnv, ...autoOptOutEnv(body) }) });
-  job.child = child;
-  let buf = '';
-  const onData = (chunk) => {
-    buf += chunk.toString('utf8');
-    let idx;
-    while ((idx = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, idx);
-      buf = buf.slice(idx + 1);
-      if (line.length) ingestLine(job, line);
-    }
-  };
-  child.stdout.on('data', onData);
-  child.stderr.on('data', onData);
-  child.on('close', async (code) => {
-    if (buf.trim()) ingestLine(job, buf);
-    await reloadFinalFindings(job);
-    job.done = true;
-    job.exitCode = code;
-    job.phase = job.phase === 'paused (quota)' || job.phase === 'paused (auth)' ? job.phase : 'complete';
-    job.push({ type: 'snapshot', ...job.snapshot() });
-    job.push({ type: 'done', ...job.snapshot(), exitCode: code });
-    if (job.runId) {
-      const status = code === 0 ? 'completed' : 'failed';
-      const agents = job.agentStatus ? Object.keys(job.agentStatus) : [];
-      pgCompleteRun(job.runId, status, agents, 0, 0, Date.now() - (job.startedAt || Date.now())).catch(() => {});
-      pgLogActivity(null, 'run_complete', 'run', job.dbRunId, { status, findings: (job.findings || []).length }, null).catch(() => {});
-    }
-  });
-  child.on('error', (err) => {
-    if (job.done) return;
-    job.done = true;
-    job.exitCode = -1;
-    job.phase = 'failed';
-    job.push({ type: 'log', line: `[web] failed to start neurosploit: ${err.message}` });
-    job.push({ type: 'snapshot', ...job.snapshot() });
-    job.push({ type: 'done', ...job.snapshot(), exitCode: -1 });
-  });
-  return job;
+    const cloudEnv = cloudProv ? await cloudEnvOverrides(cloudProv) : {};
+    const child = spawn(BIN, args, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...cloudEnv, ...autoOptOutEnv(body) }) });
+    job.child = child;
+    let buf = '';
+    const onData = (chunk) => {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (line.length) ingestLine(job, line);
+      }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.on('close', async (code) => {
+      if (buf.trim()) ingestLine(job, buf);
+      await reloadFinalFindings(job);
+      await cleanupJobTemp(id);
+      job.done = true;
+      job.exitCode = code;
+      job.phase = job.phase === 'paused (quota)' || job.phase === 'paused (auth)' ? job.phase : 'complete';
+      job.push({ type: 'snapshot', ...job.snapshot() });
+      job.push({ type: 'done', ...job.snapshot(), exitCode: code });
+      if (job.runId) {
+        const status = code === 0 ? 'completed' : 'failed';
+        const agents = job.agentStatus ? Object.keys(job.agentStatus) : [];
+        pgCompleteRun(job.runId, status, agents, 0, 0, Date.now() - (job.startedAt || Date.now())).catch(() => {});
+        pgLogActivity(null, 'run_complete', 'run', job.dbRunId, { status, findings: (job.findings || []).length }, null).catch(() => {});
+      }
+    });
+    child.on('error', async (err) => {
+      if (job.done) return;
+      await cleanupJobTemp(id);
+      job.done = true;
+      job.exitCode = -1;
+      job.phase = 'failed';
+      job.push({ type: 'log', line: `[web] failed to start neurosploit: ${err.message}` });
+      job.push({ type: 'snapshot', ...job.snapshot() });
+      job.push({ type: 'done', ...job.snapshot(), exitCode: -1 });
+    });
+    return job;
+  } catch (err) {
+    // Anything thrown after the first materialize (C4/resolveUploadedArtifact/
+    // normCloudProvider 400s, spawn TypeError): remove the generated files and
+    // the half-registered job before the error propagates to handleRequest.
+    jobs.delete(id);
+    await cleanupJobTemp(id);
+    throw err;
+  }
 }
 
 /// Turn the wizard's config into the REPL commands that produce the same
@@ -3132,70 +3314,81 @@ function buildReplScript(body) {
 async function startJobViaRepl(body) {
   if (!BIN) throw new Error('neurosploit binary not found — run `cargo build --release` in neurosploit-rs/');
   const id = crypto.randomUUID();
-  const credsPath = await materializeCreds(body, id);
-  const collectionPath = await materializeCollection(body, id);
-  const script = buildReplScript({ ...body, creds: credsPath, collectionPath });
-  const scopePath = await materializeScope(body, id);
-  const auth = authArgs({ ...body, scopePath });
-  const job = new Job(id, BIN, auth, body.repo || body.target || '', body.name || '');
-  job.pinnedAgents = body.agents || [];
-  job.projectId = body.projectId || null;
-  job.dupKey = `${body.mode || 'run'} ${body.target || body.repo || ''}`;
-  job.repl = true;
-  // Non-secret params needed to relaunch this job after a restart. No API keys,
-  // no creds-file contents — only what rebuilds the engagement shape so a
-  // resumed REPL can `/continue` the harness checkpoint.
-  job.launch = sanitizeLaunch(body);
-  jobs.set(id, job);
-  persistJob(job);
+  try {
+    const credsPath = await materializeCreds(body, id);
+    const collectionPath = await materializeCollection(body, id);
+    const script = buildReplScript({ ...body, creds: credsPath, collectionPath });
+    const scopePath = await materializeScope(body, id);
+    const auth = authArgs({ ...body, scopePath });
+    const job = new Job(id, BIN, auth, body.repo || body.target || '', body.name || '');
+    job.pinnedAgents = body.agents || [];
+    job.projectId = body.projectId || null;
+    job.dupKey = `${body.mode || 'run'} ${body.target || body.repo || ''}`;
+    job.repl = true;
+    // Non-secret params needed to relaunch this job after a restart. No API keys,
+    // no creds-file contents — only what rebuilds the engagement shape so a
+    // resumed REPL can `/continue` the harness checkpoint.
+    job.launch = sanitizeLaunch(body);
+    jobs.set(id, job);
+    persistJob(job);
 
-  // The REPL session inherits the engagement's authorization from argv, so the
-  // ceiling is set before the first command is scripted into it.
-  // The operator's "More options" ride into the session as global flags, so
-  // choosing one no longer costs the live keyboard. replBlockers() already
-  // sent anything that cannot be carried down the one-shot path.
-  const replMode = body.mode || 'run';
-  const argv = [...auth, ...extraReplArgs(body.extraArgs, replMode, auth)];
-  job.args = argv;
-  const child = spawn(BIN, argv, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...(body.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(body.extraArgs, replMode), ...autoOptOutEnv(body) }) });
-  job.child = child;
-  let buf = '';
-  const onData = (chunk) => {
-    buf += chunk.toString('utf8');
-    let idx;
-    while ((idx = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, idx);
-      buf = buf.slice(idx + 1);
-      if (line.length) ingestLine(job, line);
-    }
-  };
-  child.stdout.on('data', onData);
-  child.stderr.on('data', onData);
-  // The REPL process itself exiting (e.g. after /quit) is ALSO a valid done
-  // signal, in addition to the content-based one in ingestLine().
-  child.on('close', async (code) => {
-    if (buf.trim()) ingestLine(job, buf);
-    await reloadFinalFindings(job);
-    const alreadyDone = job.done;
-    job.exitCode = code;
-    if (!alreadyDone) {
+    // The REPL session inherits the engagement's authorization from argv, so the
+    // ceiling is set before the first command is scripted into it.
+    // The operator's "More options" ride into the session as global flags, so
+    // choosing one no longer costs the live keyboard. replBlockers() already
+    // sent anything that cannot be carried down the one-shot path.
+    const replMode = body.mode || 'run';
+    const argv = [...auth, ...extraReplArgs(body.extraArgs, replMode, auth)];
+    job.args = argv;
+    const child = spawn(BIN, argv, { cwd: ROOT, env: binChildEnv({ ...process.env, ...envOverrides(), ...(body.allAgents ? { NEUROSPLOIT_ALL_AGENTS: '1' } : {}), ...extraReplEnv(body.extraArgs, replMode), ...autoOptOutEnv(body) }) });
+    job.child = child;
+    let buf = '';
+    const onData = (chunk) => {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (line.length) ingestLine(job, line);
+      }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    // The REPL process itself exiting (e.g. after /quit) is ALSO a valid done
+    // signal, in addition to the content-based one in ingestLine().
+    child.on('close', async (code) => {
+      if (buf.trim()) ingestLine(job, buf);
+      await reloadFinalFindings(job);
+      await cleanupJobTemp(id);
+      const alreadyDone = job.done;
+      job.exitCode = code;
+      if (!alreadyDone) {
+        job.done = true;
+        if (!job.phase || job.phase === 'starting') job.phase = code === 0 ? 'complete' : 'failed';
+      }
+      job.push({ type: 'snapshot', ...job.snapshot() });
+      if (!alreadyDone) job.push({ type: 'done', ...job.snapshot(), exitCode: code });
+    });
+    child.on('error', async (err) => {
+      if (job.done) return;
+      await cleanupJobTemp(id);
       job.done = true;
-      if (!job.phase || job.phase === 'starting') job.phase = code === 0 ? 'complete' : 'failed';
-    }
-    job.push({ type: 'snapshot', ...job.snapshot() });
-    if (!alreadyDone) job.push({ type: 'done', ...job.snapshot(), exitCode: code });
-  });
-  child.on('error', (err) => {
-    if (job.done) return;
-    job.done = true;
-    job.exitCode = -1;
-    job.phase = 'failed';
-    job.push({ type: 'log', line: `[web] failed to start neurosploit: ${err.message}` });
-    job.push({ type: 'snapshot', ...job.snapshot() });
-    job.push({ type: 'done', ...job.snapshot(), exitCode: -1 });
-  });
-  for (const line of script) child.stdin.write(line + '\n');
-  return job;
+      job.exitCode = -1;
+      job.phase = 'failed';
+      job.push({ type: 'log', line: `[web] failed to start neurosploit: ${err.message}` });
+      job.push({ type: 'snapshot', ...job.snapshot() });
+      job.push({ type: 'done', ...job.snapshot(), exitCode: -1 });
+    });
+    for (const line of script) child.stdin.write(line + '\n');
+    return job;
+  } catch (err) {
+    // Materialize→spawn threw (C4/resolveUploadedArtifact/normCloudProvider
+    // 400s, spawn TypeError): remove the generated files and the
+    // half-registered job before the error propagates to handleRequest.
+    jobs.delete(id);
+    await cleanupJobTemp(id);
+    throw err;
+  }
 }
 
 /// Relaunch an interrupted REPL-backed job in place: spawn a fresh REPL over a
@@ -3881,8 +4074,13 @@ async function serveRunAsset(req, res, id, rest) {
   // Separator-aware: `ns-1` must not reach into `ns-10`.
   if (full !== dir && !full.startsWith(dir + path.sep)) { res.writeHead(403); res.end(); return; }
   try {
-    const data = await fsp.readFile(full);
-    const ext = path.extname(full);
+    // SEC-002 (C6): a symlink planted inside the run dir must not follow a
+    // file out of it — the real path has to stay under the real run dir.
+    const realFull = await fsp.realpath(full);
+    const realDir = await fsp.realpath(dir);
+    if (realFull !== realDir && !realFull.startsWith(realDir + path.sep)) { res.writeHead(403); res.end(); return; }
+    const data = await fsp.readFile(realFull);
+    const ext = path.extname(realFull);
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
     res.end(data);
   } catch {
@@ -4256,6 +4454,9 @@ async function handleRequest(req, res, webAuth) {
     }
     if (req.method === 'POST' && p === '/api/exploit') {
       const body = await readBody(req);
+      // SEC-002: mode allowlist + body validation first — before dedupe,
+      // idempotency and either launch path.
+      validateLaunch(body);
       const idemKey = String(req.headers['idempotency-key'] || '').slice(0, 200);
       const idemScope = `${(req.authUser && req.authUser.username) || 'dev'} ${idemKey}`;
       let idemHash = null;
@@ -6062,4 +6263,9 @@ function startServer({ port = PORT, host = process.env.NEUROSPLOIT_WEB_HOST } = 
 
 if (require.main === module) startServer();
 
-module.exports = { startServer, atomicWriteSync, readJson, binChildEnv, poolHasKey, keypool };
+module.exports = {
+  startServer, atomicWriteSync, readJson, binChildEnv, poolHasKey, keypool,
+  // SEC-002 validator + materialization seams for direct unit tests.
+  validateLaunch, buildReplScript, materializeCreds, materializeScope, materializeCollection,
+  confinePath, __resetConfineRoots, tempMaterialDir, cleanupJobTemp,
+};
