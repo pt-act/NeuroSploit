@@ -3277,6 +3277,12 @@ function authArgs(body) {
   const args = [];
   if (body.capability) args.push('--capability-token', body.capability);
   for (const entry of body.inScope || []) args.push('--session-in-scope', entry);
+  // The wizard's hard scope reaches the REPL as a global flag (SEC-023
+  // A-WEB-SCOPE-1): the ceiling is set argv-side before the first scripted
+  // command, same class as the one-shot path's buildArgs emission. Only
+  // run/whitebox/greybox launch this way — never the host-like modes — so no
+  // sessionScoped branch can occur here.
+  if (body.scopePath) args.push('--scope-file', body.scopePath);
   if (body.environment) args.push('--session-environment', body.environment);
   if (body.policyProfile) args.push('--session-policy', body.policyProfile);
   // Egress and the OOB channel are launcher-level, like the grant: a session
@@ -3339,10 +3345,83 @@ function sanitizeLaunch(body) {
     c2Authorization: body.c2Authorization || undefined,
     c2Persistence: !!body.c2Persistence,
     c2Lateral: !!body.c2Lateral,
+    // The authorization ceiling, kept argv-side (SEC-023 A-RESUME-1) so a
+    // resumed job relaunches under its original grant instead of the
+    // defaults. Secrets stay excluded exactly as above (auth/roles/
+    // collectionData/creds — materialized files and in-memory keys only).
+    // `scope` is the rules OBJECT, never a path: the temp file is gone after
+    // cleanupJobTemp and is re-materialized at resume. Pre-fix records omit
+    // these fields and authArgs treats absent as absent — no migration.
+    capability: body.capability || undefined,
+    inScope: body.inScope || [],
+    environment: body.environment || undefined,
+    policyProfile: body.policyProfile || undefined,
+    transport: body.transport || undefined,
+    oobDomain: body.oobDomain || undefined,
+    oobHttp: body.oobHttp || undefined,
+    oobDns: body.oobDns || undefined,
+    sms: body.sms || undefined,
+    intercept: body.intercept || undefined,
+    decisionBackend: body.decisionBackend || undefined,
+    scope: body.scope && typeof body.scope === 'object' ? body.scope : undefined,
   };
 }
 
+// SEC-023 — buildReplScript is an exported seam and the ONLY defense for the
+// lines scripted straight into the REPL child's stdin (they never cross the
+// tier-gated input routes), so it fails closed on its own: every interpolated
+// value is guarded BEFORE a line is assembled. One line = one REPL command
+// (`splitn(2, whitespace)`), so CR/LF/NUL is the multi-command vector and the
+// numeric domains below are exactly what the REPL parsers accept — anything
+// else used to be silently misapplied downstream (votes rectified to 1–9,
+// chain/agents silent fallback, recon clamped 1–4) instead of refused.
+const REPL_TEXT_FIELDS = ['target', 'repo', 'models', 'focus', 'objective', 'outOfScope', 'classes', 'creds', 'collectionPath', 'compliance', 'agents'];
+// Integer domains mirror the live REPL parsers (repl.rs): /votes rectifies
+// 1–9, /recon clamps 1–4, /chain is usize and /budget token is u64 (0–2^53−1
+// here, the exact-integer bound of the web layer's number type).
+const REPL_NUMERIC_DOMAINS = {
+  votes: [1, 9],
+  chainDepth: [0, Number.MAX_SAFE_INTEGER],
+  recon: [1, 4],
+  maxAgents: [1, Number.MAX_SAFE_INTEGER],
+  tokenLimit: [1, Number.MAX_SAFE_INTEGER],
+};
+// The harness budget grammar (harness/src/budget.rs Mode::parse) — case-
+// insensitive, trimmed. An unknown budget used to print a REPL warning and
+// run unlimited; now it is refused at the seam.
+const REPL_BUDGET_MODES = new Set(['eco', 'low', 'economical', 'cheap', 'balanced', 'medium', 'normal', 'aggressive', 'full', 'deep', 'high', 'unlimited', 'off', 'none']);
+
+function guardReplText(v, field) {
+  for (const item of Array.isArray(v) ? v : [v]) {
+    if (typeof item !== 'string') throw err400(`${field}: must be a string`);
+    if (CONTROL_CHARS.test(item)) throw err400(`${field}: must not contain CR, LF or NUL`);
+  }
+}
+
+function guardReplNumeric(v, field) {
+  const [min, max] = REPL_NUMERIC_DOMAINS[field];
+  const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+  if (!Number.isInteger(n) || n < min || n > max) throw err400(`${field}: must be an integer between ${min} and ${max}`);
+}
+
 function buildReplScript(body) {
+  // Guard exactly where a line would be emitted (the same truthiness /
+  // `!== undefined` checks as the assembly below), so a 0 that keeps today's
+  // omit-line behavior is never over-rejected — `recon` is the one documented
+  // exception: its 0 is refused (A-REPL-INJ-1 numeric matrix) rather than
+  // silently defaulted to 3 by the omitted line. Text fields are guarded on
+  // presence: only CR/LF/NUL can fail, so nothing legitimate is refused.
+  for (const field of REPL_TEXT_FIELDS) {
+    if (body[field] != null) guardReplText(body[field], field);
+  }
+  if (body.votes) guardReplNumeric(body.votes, 'votes');
+  if (body.chainDepth !== undefined) guardReplNumeric(body.chainDepth, 'chainDepth');
+  if (body.recon != null) guardReplNumeric(body.recon, 'recon');
+  if (body.maxAgents) guardReplNumeric(body.maxAgents, 'maxAgents');
+  if (body.tokenLimit) guardReplNumeric(body.tokenLimit, 'tokenLimit');
+  if (body.budget && (typeof body.budget !== 'string' || !REPL_BUDGET_MODES.has(body.budget.trim().toLowerCase()))) {
+    throw err400('budget: must be one of ' + [...REPL_BUDGET_MODES].join(', '));
+  }
   const lines = [];
   if (body.mode === 'whitebox') lines.push(`/repo ${body.repo || body.target}`);
   else {
@@ -3474,9 +3553,14 @@ async function startJobViaRepl(body) {
 /// auto-recovers the harness's on-disk checkpoint and `/continue`s it, carrying
 /// the prior findings forward. We reuse the SAME job object (id, feed,
 /// findings) so the browser's live view simply resumes streaming.
-function relaunchJobViaRepl(job) {
+async function relaunchJobViaRepl(job) {
   const launch = job.launch || {};
-  const auth = authArgs(launch);
+  // Re-materialize the scope file BEFORE anything else (SEC-023 A-RESUME-1):
+  // a resumed job must run under its original authorization ceiling, and a
+  // scope-write failure refuses the relaunch with the job untouched — still
+  // interrupted, no partial spawn.
+  const scopePath = await materializeScope(launch, job.id);
+  const auth = authArgs({ ...launch, scopePath });
   job.repl = true;
   job.done = false;
   job.exitCode = null;
@@ -4599,7 +4683,7 @@ async function handleRequest(req, res, webAuth) {
           return sendJson(res, 409, { error: `set the API key for ${[...new Set(missing)].join(', ')} again (it is kept only in memory), then resume` });
         }
       }
-      relaunchJobViaRepl(job);
+      await relaunchJobViaRepl(job);
       return sendJson(res, 200, { ok: true, id: job.id, interactive: true });
     }
     m = p.match(/^\/api\/exploit\/([^/]+)\/stop$/);
@@ -6354,5 +6438,8 @@ module.exports = {
   startServer, atomicWriteSync, readJson, binChildEnv, poolHasKey, keypool,
   // SEC-002 validator + materialization seams for direct unit tests.
   validateLaunch, buildReplScript, materializeCreds, materializeScope, materializeCollection,
+  // SEC-023 launch-path seams: authArgs/sanitizeLaunch round-trip (A-RESUME-1)
+  // and the buildScopeYaml golden (A-WEB-SCOPE-1).
+  authArgs, sanitizeLaunch, buildScopeYaml,
   confinePath, __resetConfineRoots, tempMaterialDir, cleanupJobTemp,
 };
