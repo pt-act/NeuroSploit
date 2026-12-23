@@ -50,6 +50,19 @@ pub enum Task {
     Default,
 }
 
+impl Task {
+    /// The routing event vocabulary's closed task class. `Select` rides with
+    /// `Recon` (same fast triage class) — the vocabulary has four names.
+    pub fn name(self) -> &'static str {
+        match self {
+            Task::Recon | Task::Select => "Recon",
+            Task::Exploit => "Exploit",
+            Task::Validate => "Validate",
+            Task::Default => "Default",
+        }
+    }
+}
+
 /// Heuristic: is this a fast/cheap model id (good for recon/triage)?
 fn is_fast(model: &str) -> bool {
     let m = model.to_lowercase();
@@ -325,12 +338,14 @@ impl ModelPool {
         system: &str,
         user: &str,
         scope: &mut RequestScope,
+        trace: Option<&crate::routing::Trace>,
     ) -> Result<String> {
         use crate::resilience::{MAX_TRANSIENT_RETRIES, retry_delay};
 
         if self.is_cancelled() {
             return Err(anyhow!("cancelled"));
         }
+        scope.note_call(&m.provider, &m.model);
         let use_cli = m.use_cli(self.subscription);
         let cache_key = crate::cache::key(&m.provider, &m.model, use_cli, system, user);
         if let Some(hit) = crate::cache::get(&cache_key) {
@@ -360,7 +375,15 @@ impl ModelPool {
             };
             let key = cred.as_ref().map(|c| c.key.clone()).unwrap_or_default();
             if let Some(c) = &cred {
-                scope.note_engaged(&m.provider, &c.entry_id);
+                if let Some((from, _)) = scope.note_engaged(&m.provider, &c.entry_id) {
+                    if let Some(line) =
+                        trace.and_then(|t| t.rotation(&m.provider, &m.model, c, &from, scope))
+                    {
+                        if let Some(tx) = &progress {
+                            let _ = tx.send(line).await;
+                        }
+                    }
+                }
             }
             // Transient errors retry the same credential (no rotation); every
             // retry still spends one provider attempt from the request budget.
@@ -403,6 +426,9 @@ impl ModelPool {
                 match r {
                     Ok(t) => {
                         scope.note_attempt();
+                        if let Some(tr) = trace {
+                            let _ = tr.attempt(&m.provider, &m.model, cred.as_ref(), scope);
+                        }
                         if let Some(c) = &cred {
                             scope.mark_success(c);
                         }
@@ -413,9 +439,19 @@ impl ModelPool {
                         let tf = crate::keyrotation::typed(&e);
                         if tf.attempted {
                             scope.note_attempt();
+                            if let Some(tr) = trace {
+                                let _ = tr.attempt(&m.provider, &m.model, cred.as_ref(), scope);
+                            }
                         }
                         if let Some(c) = &cred {
                             scope.mark(c, &tf);
+                        }
+                        if let Some(line) = trace
+                            .and_then(|t| t.classified(&m.provider, &m.model, cred.as_ref(), &tf, scope))
+                        {
+                            if let Some(tx) = &progress {
+                                let _ = tx.send(line).await;
+                            }
                         }
                         last = Some(tf.clone());
                         if tf.transient
@@ -443,7 +479,48 @@ impl ModelPool {
     }
 
     /// Router-aware completion. `label` tags streamed activity (agent name).
+    /// One logical request = one routing budget = one `Trace`: it ends in
+    /// exactly one routing event — `served` on success, else the `terminal`
+    /// state it reached (FEAT-failover-observability F1/F6).
     pub async fn complete_routed(&self, task: Task, label: &str, system: &str, user: &str) -> Result<(ModelRef, String)> {
+        let trace = crate::routing::Trace::new(task.name(), label);
+        let mut scope = RequestScope::new(self.clock.clone());
+        let mut end: Option<crate::routing::End> = None;
+        let r = self
+            .sweep_routed(task, label, system, user, &mut scope, &mut end, &trace)
+            .await;
+        match &r {
+            Ok((m, _)) => {
+                let _ = trace.served(&m.provider, &m.model, scope.served(), &scope);
+            }
+            Err(_) => {
+                let e = end.take().unwrap_or_else(|| crate::routing::End::cancelled(&scope));
+                if let Some(line) = trace.terminal(&e, &scope) {
+                    if let Some(tx) = self.progress() {
+                        let _ = tx.send(line).await;
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// The routed request body: the candidate/fallback sweep over one
+    /// request-scoped key-rotation budget (SEC-025b) — candidate keys,
+    /// candidates, auto-fallbacks and the post-expiry retry all draw on it,
+    /// no inner reset. Records the terminal the request reached in `end` for
+    /// the wrapper's single request-end event.
+    #[allow(clippy::too_many_arguments)]
+    async fn sweep_routed(
+        &self,
+        task: Task,
+        label: &str,
+        system: &str,
+        user: &str,
+        scope: &mut RequestScope,
+        end: &mut Option<crate::routing::End>,
+        trace: &crate::routing::Trace,
+    ) -> Result<(ModelRef, String)> {
         // Every prompt leaves the process watermarked, so a transcript, a cached
         // completion, or a corpus scraped from any of them still says which
         // engine and which build wrote it. Off with NEUROSPLOIT_WATERMARK=off.
@@ -457,10 +534,6 @@ impl ModelPool {
         let _permit = self.sem.acquire().await.expect("semaphore closed");
         // Hold here if the operator paused. Before the permit is spent on work.
         self.pause_gate().await;
-        // One request-scoped key-rotation budget (SEC-025b) covers this whole
-        // logical request: candidate keys, candidates, auto-fallbacks and the
-        // post-expiry retry all draw on it — no inner reset.
-        let mut scope = RequestScope::new(self.clock.clone());
         // The +1 post-expiry retry and the manual park are one-shot per request.
         let mut waited = false;
         let mut parked = false;
@@ -511,7 +584,7 @@ impl ModelPool {
                     break;
                 }
                 let m = order[i].clone();
-                match self.one(label, &m, system, user, &mut scope).await {
+                match self.one(label, &m, system, user, scope, Some(trace)).await {
                     Ok(text) => {
                         self.reset_auth_fails();
                         self.record_tokens(text.len());
@@ -580,8 +653,9 @@ impl ModelPool {
                     }
                     continue;
                 }
-                Terminal::Wait(_) => {
+                Terminal::Wait(dl) => {
                     // No post-expiry budget left: the last error, no wait.
+                    *end = Some(crate::routing::End::wait(dl, scope));
                     return Err(last);
                 }
                 Terminal::Park => {
@@ -597,6 +671,7 @@ impl ModelPool {
                             continue;
                         }
                     }
+                    *end = Some(crate::routing::End::park(scope));
                     return Err(last);
                 }
                 Terminal::GiveUp => {
@@ -619,6 +694,17 @@ impl ModelPool {
                             continue;
                         }
                     }
+                    // Terminal class agrees with the park notice by
+                    // construction: both derive from the typed classification.
+                    let last_class = scope.last_failure();
+                    let kind = if auth_failed {
+                        Some("auth")
+                    } else if exhausted {
+                        Some("quota")
+                    } else {
+                        crate::routing::class_of(last_class.as_ref())
+                    };
+                    *end = Some(crate::routing::End::giveup(kind, scope));
                     return Err(last);
                 }
             }
@@ -803,7 +889,8 @@ impl ModelPool {
             };
             // Each vote is its own logical request: its own rotation budget.
             let mut scope = RequestScope::new(self.clock.clone());
-            if let Ok(text) = self.one("validate", m, system, user, &mut scope).await {
+            // Not a routed request: no routing events (unknown, never zero).
+            if let Ok(text) = self.one("validate", m, system, user, &mut scope, None).await {
                 match parse_verdict(&text) {
                     Verdict::Confirmed => tally.confirmed += 1,
                     Verdict::Rejected => tally.rejected += 1,

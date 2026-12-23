@@ -41,7 +41,7 @@ pub enum KeyState {
 
 /// One selectable credential for a provider: a saved pool entry, or the
 /// single-entry ephemeral pool a set environment variable forms.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Credential {
     /// Pool entry id, or `env:<VARNAME>`.
     pub entry_id: String,
@@ -50,6 +50,20 @@ pub struct Credential {
     /// Health revision at enumeration (0 for env pseudo-entries).
     pub revision: u64,
     pub state: KeyState,
+}
+
+// Manual on purpose: `key` must never reach a `{:?}` line (FEAT-failover-obs
+// F5). Derive once and any debug print in a log path leaks the secret.
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("entry_id", &self.entry_id)
+            .field("key", &"<redacted>")
+            .field("env", &self.env)
+            .field("revision", &self.revision)
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 /// The result of one credential selection.
@@ -88,6 +102,10 @@ pub struct RequestScope {
     /// Last credential engaged per provider — a change of credential inside one
     /// provider's key rotation is a handoff; provider/model fallbacks are not.
     engaged: BTreeMap<String, String>,
+    /// Last candidate dispatched against, and the credential that served the
+    /// request (routing terminal/served context).
+    last_call: Option<(String, Option<String>)>,
+    served: Option<Credential>,
     last: Option<TypedFailure>,
     cap_hit: bool,
 }
@@ -101,6 +119,8 @@ impl RequestScope {
             eligible: BTreeSet::new(),
             states: BTreeMap::new(),
             engaged: BTreeMap::new(),
+            last_call: None,
+            served: None,
             last: None,
             cap_hit: false,
         }
@@ -125,13 +145,31 @@ impl RequestScope {
 
     /// The replacement credential engaged — counts a key rotation when the
     /// credential changed within one provider. Same-key reselections and
-    /// provider/model fallbacks never count.
-    pub fn note_engaged(&mut self, provider: &str, entry_id: &str) {
-        if let Some(prev) = self.engaged.insert(provider.to_string(), entry_id.to_string()) {
+    /// provider/model fallbacks never count. Returns the `from → to` entry ids
+    /// of a counted change so the caller can emit the rotation event.
+    pub fn note_engaged(&mut self, provider: &str, entry_id: &str) -> Option<(String, String)> {
+        let prev = self.engaged.insert(provider.to_string(), entry_id.to_string());
+        if let Some(prev) = prev {
             if prev != entry_id {
                 record_handoff();
+                return Some((prev, entry_id.to_string()));
             }
         }
+        None
+    }
+
+    /// The candidate a request is currently working on (terminal context).
+    pub fn note_call(&mut self, provider: &str, model: &str) {
+        self.last_call = Some((provider.to_string(), Some(model.to_string())));
+    }
+
+    pub fn last_call(&self) -> Option<(String, Option<String>)> {
+        self.last_call.clone()
+    }
+
+    /// The credential that served this request, if any (cache hits have none).
+    pub fn served(&self) -> Option<&Credential> {
+        self.served.as_ref()
     }
 
     /// Select the next credential for a provider (file order, skipping
@@ -214,8 +252,10 @@ impl RequestScope {
         let _ = crate::keypool_health::cas(&dir, &cred.entry_id, cred.revision, &ev, now);
     }
 
-    /// Successful use releases the claim and marks the entry healthy.
+    /// Successful use releases the claim and marks the entry healthy. Also
+    /// records the serving credential for the request's `served` event.
     pub fn mark_success(&mut self, cred: &Credential) {
+        self.served = Some(cred.clone());
         self.states.insert(cred.entry_id.clone(), KeyState::Eligible);
         if cred.env {
             return;
@@ -334,13 +374,23 @@ fn splice_count(path: &Path, n: u64) {
     }
 }
 
-/// Write a JSON file whose bytes embed the current `key_rotations` count,
-/// serialized with the counter persists (exactness under concurrency).
-pub fn write_json_with_count<F: FnOnce(u64) -> Vec<u8>>(path: &Path, build: F) -> std::io::Result<()> {
+/// Write a JSON file whose bytes embed the current `key_rotations` count and
+/// the routing summary, serialized with the counter persists (exactness under
+/// concurrency — never spliced stale, never wiped).
+pub fn write_json_with_snapshot<F: FnOnce(u64, &Value) -> Vec<u8>>(
+    path: &Path,
+    build: F,
+) -> std::io::Result<()> {
     let _g = PERSIST.lock().unwrap_or_else(|e| e.into_inner());
     let n = COUNT.load(Ordering::SeqCst);
-    let bytes = build(n);
+    let bytes = build(n, &crate::routing::summary_json());
     crate::state::write_atomic(path, &bytes)
+}
+
+/// Run `f` serialized against every persist (counter, stream, summary splices).
+pub(crate) fn with_persist<R>(f: impl FnOnce() -> R) -> R {
+    let _g = PERSIST.lock().unwrap_or_else(|e| e.into_inner());
+    f()
 }
 
 /// Extract the typed failure from an anyhow error (pre-attempt errors wrap as
@@ -352,4 +402,4 @@ pub fn typed(e: &anyhow::Error) -> TypedFailure {
 }
 
 #[cfg(test)]
-mod acceptance;
+pub(crate) mod acceptance;

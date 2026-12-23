@@ -145,9 +145,15 @@ mod tests {
 
     #[test]
     fn roundtrips_in_memory() {
+        let prev = std::env::var("NEUROSPLOIT_CACHE").ok();
         std::env::set_var("NEUROSPLOIT_CACHE", "on");
         let k = key("test", "roundtrip", false, "s", "u");
         put(&k, "test", "hello");
         assert_eq!(get(&k).as_deref(), Some("hello"));
+        // The var is process-global: leave it as the suite had it.
+        match prev {
+            Some(v) => std::env::set_var("NEUROSPLOIT_CACHE", v),
+            None => std::env::remove_var("NEUROSPLOIT_CACHE"),
+        }
     }
 }

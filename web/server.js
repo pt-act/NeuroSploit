@@ -2578,6 +2578,68 @@ async function reloadFinalFindings(job) {
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 function stripAnsi(s) { return s.replace(ANSI_RE, ''); }
 
+// Routing stream schema (F1): a closed field allowlist shared by the marker
+// ingest and the /api/runs/:id/routing route. The stream is redacted by
+// construction upstream, but every line is re-checked here — an unknown field
+// (a planted `key`, a corrupt one) is dropped before it can reach the feed or
+// any API response. Lines that fail the schema parse (bad JSON, no closed
+// `ev` vocabulary tag) are counted as unparsed, never served.
+const ROUTING_EV_TYPES = new Set(['attempt', 'classified', 'rotation', 'served', 'terminal']);
+const ROUTING_FIELD_TYPES = {
+  v: 'number', ts: 'number', task: 'string', label: 'string', provider: 'string',
+  model: 'string', kind: 'string', code: 'string', deadline: 'number',
+  reason: 'string', attempts_used: 'number', selections_used: 'number',
+};
+const ROUTING_ENTRY_FIELDS = ['id', 'preview', 'env', 'from'];
+
+function routingEvent(line) {
+  let obj;
+  try { obj = JSON.parse(line); } catch { return null; }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  if (typeof obj.ev !== 'string' || !ROUTING_EV_TYPES.has(obj.ev)) return null;
+  const out = { ev: obj.ev };
+  for (const [field, type] of Object.entries(ROUTING_FIELD_TYPES)) {
+    if (typeof obj[field] === type) out[field] = obj[field];
+  }
+  const e = obj.entry;
+  if (e === null) out.entry = null;
+  else if (e && typeof e === 'object' && !Array.isArray(e)) {
+    const entry = {};
+    for (const f of ROUTING_ENTRY_FIELDS) if (f in e) entry[f] = e[f];
+    out.entry = entry;
+  }
+  return out;
+}
+
+// The routing tail for the run-detail panel: parsed events (last 200), the
+// exact summary status.json carries, and an honest unparsed count. A final
+// line without its newline is a torn crash-tail write — expected, counted
+// nowhere. Raw bytes are never served.
+async function routingTail(dir) {
+  const [raw, status] = await Promise.all([
+    fsp.readFile(path.join(dir, 'routing.jsonl'), 'utf8').catch(() => ''),
+    readJsonSafe(path.join(dir, 'status.json'), {}),
+  ]);
+  const summary = status.routing
+    || { events: 0, truncated: false, served: 0, served_labeled: 0, label_missing: 0, last_terminal: null };
+  const lines = raw.split('\n');
+  if (raw.length && !raw.endsWith('\n')) lines.pop(); // torn tail: not counted
+  let unparsedLines = 0;
+  const events = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const ev = routingEvent(line);
+    if (ev) events.push(ev);
+    else unparsedLines += 1;
+  }
+  return {
+    summary,
+    events: events.slice(-200),
+    truncated: !!summary.truncated,
+    unparsed_lines: unparsedLines,
+  };
+}
+
 function ingestLine(job, rawLine) {
   const line = stripAnsi(rawLine);
   const low = line.toLowerCase();
@@ -2643,6 +2705,22 @@ function ingestLine(job, rawLine) {
       job.push({ type: 'finding', finding });
       if (job.dbRunId) pgSaveFinding(job.dbRunId, finding).catch(() => {});
     } catch { /* ignore malformed line */ }
+  }
+
+  // Routing event stream markers (same shape as finding_json). The allowlist
+  // drops unknown fields, so a planted `key` in a corrupt stream never reaches
+  // the feed. Only typed terminal markers move the phase; everything else
+  // stays on the prose matching above.
+  const rj = norm.match(/^routing_json:\s*(.+)$/);
+  if (rj) {
+    const ev = routingEvent(rj[1]);
+    if (ev) {
+      job.push({ type: 'routing', data: ev });
+      if (ev.ev === 'terminal') {
+        if (ev.kind === 'quota') job.phase = 'paused (quota)';
+        else if (ev.kind === 'auth') job.phase = 'paused (auth)';
+      }
+    }
   }
 
   // Adaptive engine events
@@ -4426,6 +4504,15 @@ async function handleRequest(req, res, webAuth) {
       const detail = await runDetail(decodeURIComponent(m[1]));
       if (!detail) return sendJson(res, 404, { error: 'run not found' });
       return sendJson(res, 200, detail);
+    }
+    // The routing event tail: parsed through the F1 allowlist, bounded at 200
+    // events, never raw bytes. Tier R by the default-GET rule; no-store by the
+    // isApi header path.
+    m = p.match(/^\/api\/runs\/([^/]+)\/routing$/);
+    if (req.method === 'GET' && m) {
+      const dir = safeRunDir(decodeURIComponent(m[1]));
+      if (!dir) return sendJson(res, 404, { error: 'run not found' });
+      return sendJson(res, 200, await routingTail(dir));
     }
     m = p.match(/^\/api\/runs\/([^/]+)\/asset\/(.+)$/);
     if (req.method === 'GET' && m) {

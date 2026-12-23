@@ -56,12 +56,12 @@ impl RunLive {
         // Streamed agent events are tagged "@label <event>": keep the actionable
         // ones (commands, net, tools, file edits, phases) so the operator sees
         // exactly what each agent is running — drop only long model reasoning
-        // (ai:), token telemetry (tokens:), and machine JSON (finding_json:).
+        // (ai:), token telemetry (tokens:), and machine JSON (finding_json:/routing_json:).
         let payload = line.strip_prefix('@')
             .and_then(|r| r.split_once(' ').map(|(_, rest)| rest))
             .unwrap_or(line);
         let plow = payload.to_lowercase();
-        if !low.starts_with("finding_json:") && !plow.starts_with("ai:") && !plow.starts_with("tokens:") {
+        if !low.starts_with("finding_json:") && !low.starts_with("routing_json:") && !plow.starts_with("ai:") && !plow.starts_with("tokens:") {
             let clean: String = line.chars().take(160).collect();
             self.last = clean.clone();
             self.feed.push(clean);

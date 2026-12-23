@@ -26,9 +26,9 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// Isolated base dir + env sandbox. Holds `ENV_LOCK` for the test's whole
 /// lifetime and restores every touched variable on drop.
-struct Scratch {
+pub(crate) struct Scratch {
     _guard: MutexGuard<'static, ()>,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     saved: Vec<(&'static str, Option<OsString>)>,
 }
 
@@ -37,7 +37,7 @@ fn save(saved: &mut Vec<(&'static str, Option<OsString>)>, key: &'static str) {
 }
 
 impl Scratch {
-    fn new(tag: &str) -> Scratch {
+    pub(crate) fn new(tag: &str) -> Scratch {
         let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
@@ -70,7 +70,7 @@ impl Scratch {
             save(&mut saved, k);
         }
         // A fixed env for the whole test: the saved pool is the only credential
-        // source, the mock dir is the only PATH entry, no proxies, no canaries.
+        // source, the mock dir resolves `claude`, no proxies, no canaries.
         for k in [
             "LITELLM_API_KEY",
             "ZAI_API_KEY",
@@ -88,7 +88,16 @@ impl Scratch {
             std::env::remove_var(k);
         }
         std::env::set_var("NEUROSPLOIT_BASE", &root);
-        std::env::set_var("PATH", root.join("bin"));
+        // The mock dir goes first so `claude` is always the mock — but PATH is
+        // not replaced: suites running beside this one spawn system tools, and
+        // a hidden python3 breaks them while the lock is held.
+        let mut path_entries = vec![root.join("bin")];
+        path_entries.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        std::env::set_var("PATH", std::env::join_paths(path_entries).unwrap());
+        // The completion cache serves earlier runs' answers for repeated
+        // prompts; off for the whole test (Drop restores the setting).
+        save(&mut saved, "NEUROSPLOIT_CACHE");
+        std::env::set_var("NEUROSPLOIT_CACHE", "off");
         // Every test starts the rotation counter from its own status.json.
         std::fs::write(
             root.join("status.json"),
@@ -97,6 +106,7 @@ impl Scratch {
         .unwrap();
         std::fs::write(root.join("meta.json"), r#"{"key_rotations":0}"#).unwrap();
         keyrotation::init(&root);
+        crate::routing::init(&root);
         Scratch {
             _guard: guard,
             root,
@@ -108,7 +118,7 @@ impl Scratch {
         self.root.join(".neurosploit")
     }
 
-    fn write_keys(&self, provider: &str, entries: &[(&str, &str)]) {
+    pub(crate) fn write_keys(&self, provider: &str, entries: &[(&str, &str)]) {
         let arr: Vec<Value> = entries
             .iter()
             .map(|(id, key)| serde_json::json!({"id": id, "key": key}))
@@ -124,20 +134,20 @@ impl Scratch {
         std::fs::write(&path, v.to_string()).unwrap();
     }
 
-    fn status_rotations(&self) -> u64 {
+    pub(crate) fn status_rotations(&self) -> u64 {
         let raw = std::fs::read_to_string(self.root.join("status.json")).unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         v["key_rotations"].as_u64().unwrap()
     }
 
-    fn meta_rotations(&self) -> u64 {
+    pub(crate) fn meta_rotations(&self) -> u64 {
         let raw = std::fs::read_to_string(self.root.join("meta.json")).unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         v["key_rotations"].as_u64().unwrap()
     }
 
     /// Install the mock `claude` into the (only) PATH dir and return its log.
-    fn install_mock_claude(&self) -> PathBuf {
+    pub(crate) fn install_mock_claude(&self) -> PathBuf {
         let log = self.root.join("claude.log");
         let script = self.root.join("bin/claude");
         std::fs::write(&script, MOCK_CLAUDE).unwrap();
@@ -190,14 +200,14 @@ esac
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct HttpResp {
+pub(crate) struct HttpResp {
     status: u16,
     headers: Vec<(String, String)>,
     body: String,
 }
 
 impl HttpResp {
-    fn json(status: u16, body: &str) -> HttpResp {
+    pub(crate) fn json(status: u16, body: &str) -> HttpResp {
         HttpResp {
             status,
             headers: vec![("content-type".into(), "application/json".into())],
@@ -206,18 +216,18 @@ impl HttpResp {
     }
 }
 
-struct HttpMock {
+pub(crate) struct HttpMock {
     addr: std::net::SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
     _join: tokio::task::JoinHandle<()>,
 }
 
 impl HttpMock {
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
 
-    fn base(&self) -> String {
+    pub(crate) fn base(&self) -> String {
         format!("http://{}/v1", self.addr)
     }
 }
@@ -229,7 +239,7 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Scripted localhost HTTP server: pops one canned response per request (the
 /// last response repeats once the script runs out) and records each request's
 /// Authorization / api-key header in arrival order.
-fn http_mock(script: Vec<HttpResp>) -> HttpMock {
+pub(crate) fn http_mock(script: Vec<HttpResp>) -> HttpMock {
     let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen2 = seen.clone();
     let queue = Arc::new(Mutex::new(VecDeque::from(script)));
@@ -309,29 +319,35 @@ fn http_mock(script: Vec<HttpResp>) -> HttpMock {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Unique prompt per call: the completion cache is process-global and a hit
-/// would skip the whole rotation flow under test.
-fn uniq(tag: &str) -> (String, String) {
+/// Unique prompt per call: the completion cache is process-global and its disk
+/// store outlives the test run, so a bare counter would replay identical
+/// prompts on the next full-suite run — stale hits skip the whole rotation flow
+/// under test. The nanos make every prompt ever sent unique.
+pub(crate) fn uniq(tag: &str) -> (String, String) {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    (format!("sys-{tag}-{n}"), format!("user-{tag}-{n}"))
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (format!("sys-{tag}-{ns}-{n}"), format!("user-{tag}-{ns}-{n}"))
 }
 
-fn pool_with(models: &[&str]) -> ModelPool {
+pub(crate) fn pool_with(models: &[&str]) -> ModelPool {
     ModelPool::new(models.iter().map(|m| ModelRef::parse(m)).collect(), 1)
 }
 
 /// Virtual clock for `#[tokio::test(start_paused)]`: cooldown waits auto-advance.
-fn paused_clock() -> Clock {
+pub(crate) fn paused_clock() -> Clock {
     let start = tokio::time::Instant::now();
     Arc::new(move || T0 + (tokio::time::Instant::now() - start).as_secs() as i64)
 }
 
-fn http_500() -> HttpResp {
+pub(crate) fn http_500() -> HttpResp {
     HttpResp::json(500, r#"{"error":{}}"#)
 }
 
-fn http_429() -> HttpResp {
+pub(crate) fn http_429() -> HttpResp {
     HttpResp::json(
         429,
         r#"{"error":{"code":"rate_limit_exceeded","message":"CANARY-BODY-XYZ"}}"#,
@@ -762,7 +778,7 @@ async fn c5_concurrent_handoffs_persist_an_exact_count() {
     assert_eq!(s.status_rotations(), 100);
     assert_eq!(s.meta_rotations(), 100);
     let out = s.root.join("with-count.json");
-    keyrotation::write_json_with_count(&out, |n| format!(r#"{{"key_rotations":{n}}}"#).into_bytes())
+    keyrotation::write_json_with_snapshot(&out, |n, _| format!(r#"{{"key_rotations":{n}}}"#).into_bytes())
         .unwrap();
     let v: Value =
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
