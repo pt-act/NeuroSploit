@@ -478,6 +478,10 @@ impl Reader {
 pub struct SessionAuth {
     pub capability: Option<String>,
     pub in_scope: Vec<String>,
+    /// Hard scope + guardrails from a YAML file. Applied at startup before the
+    /// first scripted command can run — the ceiling must validate the whole
+    /// script, not arrive mid-way through it. `--in-scope` entries add to it.
+    pub scope_file: Option<String>,
     pub environment: Option<String>,
     pub policy: Option<String>,
     /// Egress route. Passed in like the grant, and for the same reason: a
@@ -488,6 +492,30 @@ pub struct SessionAuth {
     pub oob_http: Option<String>,
     pub oob_dns: Option<String>,
     pub sms: Option<String>,
+}
+
+/// Load a scope file fail-closed — the single load path behind every
+/// `--scope-file` consumer (REPL sessions and one-shot engagements alike).
+/// Empty hard = refused: applied anyway, `effective_scope` would fall back to
+/// a target-only ceiling and silently drop the file's exclusions and
+/// observe-only rules.
+pub fn load_scope_file(path: &str) -> anyhow::Result<harness::scope::ScopePolicy> {
+    let sp = harness::scope::ScopePolicy::from_file(std::path::Path::new(path))
+        .map_err(|e| anyhow::anyhow!("could not read {path}: {e}"))?;
+    if sp.hard.is_empty() {
+        anyhow::bail!("{path} sets no hard scope — nothing would be authorized; refusing it");
+    }
+    Ok(sp)
+}
+
+/// Apply a scope file to a session — the apply path shared by the
+/// interactive `/scope-file` command and argv startup (`--scope-file`). A
+/// refused file leaves the session unmutated: a session must fail closed
+/// rather than run unscoped.
+fn apply_scope_file(s: &mut Session, path: &str) -> anyhow::Result<()> {
+    s.policy = load_scope_file(path)?;
+    s.scope_pinned = true;
+    Ok(())
 }
 
 pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
@@ -514,7 +542,18 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
     if resumed || past > 0 {
         println!("  ↻ resumed project session from {} — {} past run(s)", proj_dir().display(), past);
     }
-    // Authorization from the launcher, applied before anything can run.
+    // Authorization from the launcher, applied before anything can run. The
+    // scope file comes first — it IS the ceiling; --in-scope entries add to it
+    // below and a capability token can still constrain it after that. Applied
+    // before the first scripted command so the ceiling validates the whole
+    // script; a refused file aborts the session (non-zero exit, job failed).
+    if let Some(path) = auth.scope_file.as_deref() {
+        apply_scope_file(&mut s, path)?;
+        println!(
+            "  \x1b[32m📋 scope imported\x1b[0m from {path} — {}",
+            s.policy.summary()
+        );
+    }
     if let Some(envname) = auth.environment.as_deref() {
         match harness::policy::Environment::parse(envname) {
             Some(e) => s.engagement.safety.environment = e,
@@ -967,59 +1006,53 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
                     println!("  current scope: {}", s.policy.summary());
                     continue;
                 }
-                match harness::scope::ScopePolicy::from_file(std::path::Path::new(path)) {
-                    Ok(sp) => {
-                        if sp.hard.is_empty() {
-                            println!("  \x1b[33m⚠ {path} sets no hard scope — nothing would be authorized; not applied.\x1b[0m");
-                        } else {
-                            s.scope_pinned = true;
-                            s.policy = sp;
-                            println!("  \x1b[32m📋 scope imported\x1b[0m from {path} — {}", s.policy.summary());
-                            // A target left over from a previous session may be
-                            // outside the imported scope (it would be denied on
-                            // /run). Reseed it from the scope's first host so the
-                            // run is ready and consistent with what was imported.
-                            let cur_ok = s.target.as_deref().map(|t| s.policy.in_hard_scope(t)).unwrap_or(false);
-                            if !cur_ok {
-                                let had_target = s.target.is_some();
-                                if let Some(seed) = scope_seed_target(&s.policy) {
-                                    if had_target { println!("  \x1b[33m⚠ previous target was outside this scope — target reset to {seed}\x1b[0m"); }
-                                    s.target = Some(seed);
-                                }
+                match apply_scope_file(&mut s, path) {
+                    Ok(()) => {
+                        println!("  \x1b[32m📋 scope imported\x1b[0m from {path} — {}", s.policy.summary());
+                        // A target left over from a previous session may be
+                        // outside the imported scope (it would be denied on
+                        // /run). Reseed it from the scope's first host so the
+                        // run is ready and consistent with what was imported.
+                        let cur_ok = s.target.as_deref().map(|t| s.policy.in_hard_scope(t)).unwrap_or(false);
+                        if !cur_ok {
+                            let had_target = s.target.is_some();
+                            if let Some(seed) = scope_seed_target(&s.policy) {
+                                if had_target { println!("  \x1b[33m⚠ previous target was outside this scope — target reset to {seed}\x1b[0m"); }
+                                s.target = Some(seed);
                             }
-                            // Optional engagement settings in the SAME file:
-                            // target, models, focus, objective, authorization,
-                            // classes — so one YAML defines the whole engagement.
-                            if let Ok(text) = std::fs::read_to_string(path) {
-                                let meta = read_engagement_meta(&text);
-                                if let Some(t) = meta.target {
-                                    if s.policy.in_hard_scope(&t) {
-                                        // A wildcard target (`*.nasa.gov`) is not a
-                                        // host to probe — seed with the apex, since
-                                        // the scope already authorizes the subdomains.
-                                        let host = harness::scope::host_of(&t);
-                                        let seed = if let Some(apex) = host.strip_prefix("*.") { format!("https://{apex}") }
-                                                   else if t.contains("://") { t.clone() } else { format!("https://{host}") };
-                                        s.target = Some(seed.clone());
-                                        println!("  \x1b[2m· target: {seed}\x1b[0m");
-                                    } else { println!("  \x1b[33m⚠ file's target {t} is outside its own scope — ignored\x1b[0m"); }
-                                }
-                                if !meta.models.is_empty() { s.models = meta.models.clone(); println!("  \x1b[2m· models: {}\x1b[0m", meta.models.join(", ")); }
-                                if let Some(f) = meta.focus { s.instructions = Some(f.clone()); println!("  \x1b[2m· focus: {f}\x1b[0m"); }
-                                if let Some(o) = meta.objective { s.objective = Some(o.clone()); println!("  \x1b[2m· objective: {o}\x1b[0m"); }
-                                if let Some(a) = meta.authorization { s.authorization = Some(a.clone()); println!("  \x1b[2m· authorization: {a}\x1b[0m"); }
-                                if !meta.classes.is_empty() {
-                                    let lib = agents::load(base);
-                                    let mut pinned: Vec<String> = Vec::new();
-                                    for c in &meta.classes { for n in agents_for_class(&lib, &c.to_lowercase()) { if !pinned.contains(&n) { pinned.push(n); } } }
-                                    if !pinned.is_empty() { s.pinned = pinned; println!("  \x1b[2m· classes: {} → {} agent(s)\x1b[0m", meta.classes.join(", "), s.pinned.len()); }
-                                }
-                            }
-                            println!("  \x1b[2mtarget: {} · /run to start · /authorization <program-url> to record the authorization\x1b[0m",
-                                s.target.clone().unwrap_or_else(|| "(set one inside this scope with /target)".into()));
                         }
+                        // Optional engagement settings in the SAME file:
+                        // target, models, focus, objective, authorization,
+                        // classes — so one YAML defines the whole engagement.
+                        if let Ok(text) = std::fs::read_to_string(path) {
+                            let meta = read_engagement_meta(&text);
+                            if let Some(t) = meta.target {
+                                if s.policy.in_hard_scope(&t) {
+                                    // A wildcard target (`*.nasa.gov`) is not a
+                                    // host to probe — seed with the apex, since
+                                    // the scope already authorizes the subdomains.
+                                    let host = harness::scope::host_of(&t);
+                                    let seed = if let Some(apex) = host.strip_prefix("*.") { format!("https://{apex}") }
+                                               else if t.contains("://") { t.clone() } else { format!("https://{host}") };
+                                    s.target = Some(seed.clone());
+                                    println!("  \x1b[2m· target: {seed}\x1b[0m");
+                                } else { println!("  \x1b[33m⚠ file's target {t} is outside its own scope — ignored\x1b[0m"); }
+                            }
+                            if !meta.models.is_empty() { s.models = meta.models.clone(); println!("  \x1b[2m· models: {}\x1b[0m", meta.models.join(", ")); }
+                            if let Some(f) = meta.focus { s.instructions = Some(f.clone()); println!("  \x1b[2m· focus: {f}\x1b[0m"); }
+                            if let Some(o) = meta.objective { s.objective = Some(o.clone()); println!("  \x1b[2m· objective: {o}\x1b[0m"); }
+                            if let Some(a) = meta.authorization { s.authorization = Some(a.clone()); println!("  \x1b[2m· authorization: {a}\x1b[0m"); }
+                            if !meta.classes.is_empty() {
+                                let lib = agents::load(base);
+                                let mut pinned: Vec<String> = Vec::new();
+                                for c in &meta.classes { for n in agents_for_class(&lib, &c.to_lowercase()) { if !pinned.contains(&n) { pinned.push(n); } } }
+                                if !pinned.is_empty() { s.pinned = pinned; println!("  \x1b[2m· classes: {} → {} agent(s)\x1b[0m", meta.classes.join(", "), s.pinned.len()); }
+                            }
+                        }
+                        println!("  \x1b[2mtarget: {} · /run to start · /authorization <program-url> to record the authorization\x1b[0m",
+                            s.target.clone().unwrap_or_else(|| "(set one inside this scope with /target)".into()));
                     }
-                    Err(e) => println!("  \x1b[31m⛔ could not read {path}: {e}\x1b[0m"),
+                    Err(e) => println!("  \x1b[31m⛔ {e}\x1b[0m"),
                 }
             }
             "/authorization" | "/authz" | "/program" => {
@@ -3908,4 +3941,57 @@ pub(crate) async fn verify_sec004b_repl_exit_ownership() {
 #[tokio::test]
 async fn sec004b_repl_exit_ownership() {
     verify_sec004b_repl_exit_ownership().await;
+}
+
+#[cfg(test)]
+mod sec023_tests {
+    use super::*;
+
+    fn write_scope(dir: &std::path::Path, name: &str, yaml: &str) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, yaml).unwrap();
+        p.display().to_string()
+    }
+
+    // SEC-023: the shared apply helper — a hard scope is imported and pinned.
+    #[test]
+    fn scope_file_applies_hard_scope() {
+        let dir = crate::unique_test_dir("ns-sec023-apply");
+        let path = write_scope(
+            &dir,
+            "hard.yaml",
+            "hard:\n  - \"example.com\"\nexclude:\n  - \"admin.example.com\"\n",
+        );
+        let mut s = Session::default();
+        assert!(!s.scope_pinned);
+        let before = s.policy.summary();
+        apply_scope_file(&mut s, &path).unwrap();
+        assert!(s.scope_pinned);
+        assert_ne!(s.policy.summary(), before);
+        assert!(s.policy.in_hard_scope("https://example.com"));
+        assert!(!s.policy.in_hard_scope("https://admin.example.com"));
+    }
+
+    // SEC-023: an empty-hard file is refused with NO session mutation — fail
+    // closed; a session must never run unscoped.
+    #[test]
+    fn scope_file_refuses_empty_hard_without_mutation() {
+        let dir = crate::unique_test_dir("ns-sec023-empty");
+        let path = write_scope(&dir, "empty.yaml", "exclude:\n  - \"x.example.com\"\n");
+        let mut s = Session::default();
+        let before = s.policy.summary();
+        assert!(apply_scope_file(&mut s, &path).is_err());
+        assert!(!s.scope_pinned);
+        assert_eq!(s.policy.summary(), before);
+    }
+
+    #[test]
+    fn scope_file_refuses_unreadable_file_without_mutation() {
+        let dir = crate::unique_test_dir("ns-sec023-missing");
+        let mut s = Session::default();
+        let before = s.policy.summary();
+        assert!(apply_scope_file(&mut s, &dir.join("no-such.yaml").display().to_string()).is_err());
+        assert!(!s.scope_pinned);
+        assert_eq!(s.policy.summary(), before);
+    }
 }

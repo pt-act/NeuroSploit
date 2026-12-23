@@ -56,6 +56,13 @@ struct Cli {
     /// Extra authorized hosts for an interactive session.
     #[arg(long = "session-in-scope", global = true)]
     session_in_scope: Vec<String>,
+    /// Load the hard scope + guardrails from a YAML file (see
+    /// examples/scope.example.yaml). Its `hard` list is the boundary;
+    /// --in-scope adds to it and a capability token still caps it. Global so
+    /// the ceiling reaches an interactive session argv-side, before the first
+    /// scripted command can run.
+    #[arg(long = "scope-file", global = true)]
+    scope_file: Option<String>,
     /// Environment for an interactive session: lab · development · staging ·
     /// production · ot-production.
     #[arg(long = "session-environment", global = true)]
@@ -322,11 +329,6 @@ enum Cmd {
         /// Without this the engagement is authorized against the target and nothing else.
         #[arg(long = "in-scope")]
         in_scope: Vec<String>,
-        /// Load the hard scope + guardrails from a YAML file (see
-        /// examples/scope.example.yaml). Its `hard` list is the boundary;
-        /// --in-scope adds to it and a capability token still caps it.
-        #[arg(long = "scope-file")]
-        scope_file: Option<String>,
         /// Environment, which scales every risk score: lab · development ·
         /// staging · production · ot-production (aliases: ics, scada).
         #[arg(long = "environment", default_value = "production")]
@@ -1388,6 +1390,7 @@ async fn main() -> anyhow::Result<()> {
             let auth = repl::SessionAuth {
                 capability: cli.capability_token.clone().or_else(|| std::env::var("NEUROSPLOIT_CAPABILITY").ok()).filter(|t| !t.trim().is_empty()),
                 in_scope: cli.session_in_scope.clone(),
+                scope_file: cli.scope_file.clone(),
                 environment: cli.session_environment.clone(),
                 policy: cli.session_policy.clone(),
                 transport: cli.transport.clone(),
@@ -1597,7 +1600,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Internal { graph, scaffold, from, expand, mermaid, save } => {
             handle_internal(graph.as_deref(), scaffold.as_deref(), &from, expand, mermaid, save.as_deref())?
         }
-        Cmd::Run { url, models, max_agents, vote_n, chain_depth, recon, quick, offline, subscription, mcp, mcp_profile, creds, focus, objective, out_of_scope, in_scope, scope_file, environment, policy, budget, token_limit, deep_test_limit, coverage_first, depth_first, sample_per_route, revalidate_poc, compliance, jira, only, all_agents, verbose, autonomy, reactive } => {
+        Cmd::Run { url, models, max_agents, vote_n, chain_depth, recon, quick, offline, subscription, mcp, mcp_profile, creds, focus, objective, out_of_scope, in_scope, environment, policy, budget, token_limit, deep_test_limit, coverage_first, depth_first, sample_per_route, revalidate_poc, compliance, jira, only, all_agents, verbose, autonomy, reactive } => {
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
             // A wildcard target (`*.zoom.us`) is domain-wide: seed recon with the
             // apex (a literal `*.zoom.us` has no DNS record to probe) and widen
@@ -1624,7 +1627,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.out_of_scope = out_of_scope;
             cfg.pinned = parse_only(&only);
             if !all_agents { cfg.profile = Some("web".into()); }
-            if let Some(path) = scope_file.as_deref() {
+            if let Some(path) = cli.scope_file.as_deref() {
                 let sp = harness::scope::ScopePolicy::from_file(std::path::Path::new(path))
                     .map_err(|e| anyhow::anyhow!("scope-file {path}: {e}"))?;
                 if sp.hard.is_empty() {
@@ -1689,6 +1692,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.verbose = verbose;
             cfg.pinned = parse_only(&only);
             cfg.research = research;
+            apply_scope_file_cfg(&mut cfg, cli.scope_file.as_deref())?;
             if quick { apply_quick(&mut cfg); }
             if !models.is_empty() {
                 cfg.models = models;
@@ -1715,6 +1719,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.instructions = focus;
             cfg.pinned = parse_only(&only);
             cfg.research = research;
+            apply_scope_file_cfg(&mut cfg, cli.scope_file.as_deref())?;
             cfg.sandbox = cli.sandbox.clone();
             cfg.neo4j = cli.neo4j.clone();
             cfg.stealth = cli.stealth;
@@ -2586,6 +2591,24 @@ pub(crate) fn print_findings_to<W: std::io::Write, E: std::io::Write>(
         let _ = writeln!(stdout, "  artifacts: {}", out.artifacts.join(", "));
         let _ = writeln!(stdout, "  (full attack graph rendered in report.html)");
     }
+}
+
+/// Consume `--scope-file` for a one-shot engagement (whitebox · greybox): the
+/// file's hard list becomes the run's ceiling, fail-closed with the same
+/// semantics as the REPL's `apply_scope_file` — a refused file errors with no
+/// partial application, never a parse-and-drop.
+fn apply_scope_file_cfg(cfg: &mut RunConfig, scope_file: Option<&str>) -> anyhow::Result<()> {
+    if let Some(path) = scope_file {
+        let sp = repl::load_scope_file(path)?;
+        println!(
+            "  \x1b[2mscope-file: {} host rule(s), {} exclusion(s), rate {}rpm\x1b[0m",
+            sp.hard.len(),
+            sp.exclude.len(),
+            sp.soft.max_requests_per_minute
+        );
+        cfg.scope = sp;
+    }
+    Ok(())
 }
 /// Parse repeated `--only` values into a clean agent allowlist. Accepts repeats
 /// and comma/semicolon-separated lists (`--only sqli,xss` == `--only sqli --only xss`).
@@ -4066,3 +4089,141 @@ pub(crate) fn write_status_checked(workdir: &Path, state: &str, extra: &str) -> 
     })
 }
 
+#[cfg(test)]
+mod sec023_tests {
+    use super::*;
+
+    // SEC-023: --scope-file is global, so the ceiling parses on a
+    // no-subcommand interactive launch AND after each subcommand — an
+    // unrecognized flag here would abort clap and silently kill the launch.
+    #[test]
+    fn scope_file_parses_global_with_and_without_subcommand() {
+        // The full Cmd enum is large enough that clap's derive recursion needs
+        // more than a test thread's 2 MiB stack — parse on a main-sized stack.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let a = ["neurosploit", "--scope-file", "/tmp/s.yaml"];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert!(cli.cmd.is_none());
+                assert_eq!(cli.scope_file.as_deref(), Some("/tmp/s.yaml"));
+
+                let a = [
+                    "neurosploit",
+                    "run",
+                    "http://t.example",
+                    "--scope-file",
+                    "/tmp/s.yaml",
+                ];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert!(matches!(cli.cmd, Some(Cmd::Run { .. })));
+                assert_eq!(cli.scope_file.as_deref(), Some("/tmp/s.yaml"));
+
+                let a = [
+                    "neurosploit",
+                    "whitebox",
+                    "/tmp/repo",
+                    "--scope-file",
+                    "/tmp/s.yaml",
+                ];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert!(matches!(cli.cmd, Some(Cmd::Whitebox { .. })));
+                assert_eq!(cli.scope_file.as_deref(), Some("/tmp/s.yaml"));
+
+                let a = [
+                    "neurosploit",
+                    "greybox",
+                    "/tmp/repo",
+                    "--url",
+                    "http://t.example",
+                    "--scope-file",
+                    "/tmp/s.yaml",
+                ];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert!(matches!(cli.cmd, Some(Cmd::Greybox { .. })));
+                assert_eq!(cli.scope_file.as_deref(), Some("/tmp/s.yaml"));
+
+                // No scope file: absent, as before.
+                let a = ["neurosploit", "run", "http://t.example"];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert_eq!(cli.scope_file, None);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn write_scope(dir: &std::path::Path, name: &str, yaml: &str) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, yaml).unwrap();
+        p.display().to_string()
+    }
+
+    // SEC-023 T-1: one-shot whitebox/greybox CONSUME --scope-file — the global
+    // hoist made it parse under those arms; dropping it would silently lose
+    // the ceiling. Hard scope lands on the run config.
+    #[test]
+    fn t1_scope_file_cfg_applies_hard_scope() {
+        let dir = unique_test_dir("ns-sec023-t1-apply");
+        let path = write_scope(
+            &dir,
+            "hard.yaml",
+            "hard:\n  - \"example.com\"\nexclude:\n  - \"admin.example.com\"\n",
+        );
+        let mut cfg = RunConfig::new("https://app.example.com");
+        let before = cfg.scope.summary();
+        apply_scope_file_cfg(&mut cfg, Some(&path)).unwrap();
+        assert_ne!(cfg.scope.summary(), before);
+        assert!(cfg.scope.in_hard_scope("https://example.com"));
+        assert!(!cfg.scope.in_hard_scope("https://admin.example.com"));
+    }
+
+    // Fail-closed like repl::apply_scope_file: empty-hard refused with NO cfg
+    // mutation — never a silent drop onto the target-only fallback.
+    #[test]
+    fn t1_scope_file_cfg_refuses_empty_hard_without_mutation() {
+        let dir = unique_test_dir("ns-sec023-t1-empty");
+        let path = write_scope(&dir, "empty.yaml", "exclude:\n  - \"x.example.com\"\n");
+        let mut cfg = RunConfig::new("https://app.example.com");
+        let before = cfg.scope.summary();
+        assert!(apply_scope_file_cfg(&mut cfg, Some(&path)).is_err());
+        assert_eq!(cfg.scope.summary(), before);
+    }
+
+    #[test]
+    fn t1_scope_file_cfg_refuses_unreadable_file_without_mutation() {
+        let dir = unique_test_dir("ns-sec023-t1-missing");
+        let mut cfg = RunConfig::new("https://app.example.com");
+        let before = cfg.scope.summary();
+        let missing = dir.join("no-such.yaml").display().to_string();
+        assert!(apply_scope_file_cfg(&mut cfg, Some(&missing)).is_err());
+        assert_eq!(cfg.scope.summary(), before);
+    }
+
+    // Absent flag: untouched, exactly as before the hoist.
+    #[test]
+    fn t1_scope_file_cfg_absent_is_a_no_op() {
+        let mut cfg = RunConfig::new("https://app.example.com");
+        let before = cfg.scope.summary();
+        apply_scope_file_cfg(&mut cfg, None).unwrap();
+        assert_eq!(cfg.scope.summary(), before);
+    }
+
+    // Wiring guard (source-shape, the harness pipeline.rs precedent): both
+    // one-shot arms must call the consumer — a parse-but-drop would silently
+    // lose the ceiling, the exact T-1 regression.
+    #[test]
+    fn t1_whitebox_greybox_arms_consume_scope_file() {
+        let src = include_str!("main.rs");
+        for arm in ["Cmd::Whitebox {", "Cmd::Greybox {"] {
+            let start = src.find(arm).unwrap_or_else(|| panic!("missing {arm}"));
+            let rest = &src[start..];
+            let end = rest.find("\n        Cmd::").unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                body.contains("apply_scope_file_cfg(&mut cfg, cli.scope_file.as_deref())"),
+                "{arm} must consume --scope-file via apply_scope_file_cfg"
+            );
+        }
+    }
+}
