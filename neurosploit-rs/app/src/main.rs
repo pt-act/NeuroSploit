@@ -2272,7 +2272,9 @@ pub(crate) fn spawn_engagement(base: &Path, mut cfg: RunConfig, mut mcp: bool, m
     let refs: Vec<ModelRef> = cfg.models.iter().map(|s| ModelRef::parse(s)).collect();
     // Seed the authoritative status.json.key_rotations counter before the pool
     // exists (resume-seeded), so handoffs persist from the first request on.
+    // The routing stream appends beside it (resume-seeded summary counters).
     harness::keyrotation::init(&workdir);
+    harness::routing::init(&workdir);
     let pool = ModelPool::with_auth(refs, cfg.concurrency, cfg.subscription, mcp_config);
     let cancel = pool.cancel_handle();
     let soft = pool.soft_handle();
@@ -3909,7 +3911,7 @@ pub(crate) fn render_compact(raw: &str) -> Option<String> {
         if let Some((label, rest)) = stripped.split_once(' ') { who = format!("[{label}] "); line = rest; }
     }
     let (tag, rest) = line.split_once(": ").unwrap_or(("", line));
-    if tag == "finding_json" { return None; } // captured for /results & /finding, not shown
+    if tag == "finding_json" || tag == "routing_json" { return None; } // captured, not shown
     let s = match tag {
         "exec" | "danger" => format!("\x1b[33m  ⌘ {who}{}\x1b[0m", trunc1(rest, 110)),
         "net" => format!("\x1b[36m  🌐 {who}{}\x1b[0m", trunc1(rest, 110)),
@@ -4051,11 +4053,16 @@ fn write_status(workdir: &Path, state: &str, extra: &str) {
 pub(crate) fn write_status_checked(workdir: &Path, state: &str, extra: &str) -> std::io::Result<()> {
     let p = workdir.join("status.json");
     // Built under the key-rotation persist lock so `key_rotations` (the
-    // authoritative counter) is embedded exactly and never wiped by this write.
-    harness::keyrotation::write_json_with_count(&p, |key_rotations| {
-        format!("{{\"state\":\"{state}\",\"ts\":{},\"key_rotations\":{key_rotations}{}}}", now_ts(),
-            if extra.is_empty() { String::new() } else { format!(",{extra}") })
-            .into_bytes()
+    // authoritative counter) and the `routing` summary are embedded exactly
+    // and never wiped by this write.
+    harness::keyrotation::write_json_with_snapshot(&p, |key_rotations, routing| {
+        format!(
+            "{{\"state\":\"{state}\",\"ts\":{},\"key_rotations\":{key_rotations},\"routing\":{}{}}}",
+            now_ts(),
+            routing,
+            if extra.is_empty() { String::new() } else { format!(",{extra}") }
+        )
+        .into_bytes()
     })
 }
 

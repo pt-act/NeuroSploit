@@ -1169,6 +1169,7 @@ function attachLiveJob(id, target, name, pinnedAgents) {
   es.addEventListener('graph', (e) => { const d = sseJson(e); if (d) updateGraphTab(d); });
   es.addEventListener('planner', (e) => { const d = sseJson(e); if (d) updatePlannerTab(d); });
   es.addEventListener('noise', (e) => { const d = sseJson(e); if (d) updateNoiseTab(d); });
+  es.addEventListener('routing', (e) => { const d = sseJson(e); if (d?.data) routingLiveRow(d.data); });
   es.addEventListener('exploration', (e) => {
     const d = sseJson(e);
     if (d && state.currentJob) {
@@ -5068,6 +5069,7 @@ function showOutput(title, text) {
 const EXTRAS_TABS = [
   ['graph', 'Attack graph'], ['chains', 'Chains'], ['todo', 'Dependencies'],
   ['traffic', 'Traffic'], ['traces', 'Traces'], ['activity', 'Workers'], ['deliverables', 'Deliverables'],
+  ['routing', 'Provider routing'],
 ];
 const STATUS_LABEL = { confirmed: 'confirmed', needs_validation: 'needs validation', hypothesis: 'hypothesis', needs_review: 'needs review' };
 
@@ -5133,6 +5135,12 @@ function extrasPanelsHtml(uid) {
   </div>
   <div class="run-tab-panel" data-tabpanel="deliverables" hidden>
     <div class="deliv-grid" data-x="deliv"></div><div class="empty-state" data-x="deliv-empty" hidden>No deliverables yet — they are written with the report.</div>
+  </div>
+  <div class="run-tab-panel" data-tabpanel="routing" hidden>
+    <div class="panel-toolbar"><div class="agents-tab-stats" data-x="rt-chips"></div><span class="muted" data-x="rt-note"></span></div>
+    <p class="panel-help" data-x="rt-trunc" hidden>⚠ The routing stream exceeded its size bound — the oldest events were dropped from the file. The counters still count every append; the loss is explicit.</p>
+    <div class="table-wrap"><table class="data-table"><thead><tr><th>Time</th><th>Task / label</th><th>Provider / model</th><th>Credential</th><th>Event</th><th>Kind</th></tr></thead><tbody data-x="rt-body"></tbody></table></div>
+    <div class="empty-state" data-x="rt-empty" hidden><b>No routing events yet</b>Attempts, credential rotations, serves and terminal outcomes are written during the run.</div>
   </div>`;
 }
 
@@ -5261,6 +5269,7 @@ async function extrasLoad(x, tab, quiet) {
     else if (tab === 'traces') await extrasTraces(x);
     else if (tab === 'activity') await extrasActivity(x);
     else if (tab === 'deliverables') renderDeliverables(x);
+    else if (tab === 'routing') await extrasRouting(x);
   } catch (e) {
     if (!quiet) toast(`Could not load ${tab}: ${e.message}`, 'error');
   }
@@ -6322,6 +6331,70 @@ function renderDeliverables(x) {
   }).join('');
 }
 
+// ---- provider routing ------------------------------------------------------
+//
+// The routing event stream: which masked credential served which request, the
+// rotations between them, and each request's terminal outcome. The stream is
+// redaction-safe by construction upstream; the panel renders only the
+// allowlisted fields the API returns.
+
+function routingRowHtml(ev) {
+  const ts = ev.ts ? new Date(ev.ts * 1000).toLocaleTimeString() : '—';
+  const cred = ev.entry ? `${ev.entry.id}${ev.entry.preview ? ` · ${ev.entry.preview}` : ''}` : '—';
+  return `<tr>
+    <td class="mono">${esc(ts)}</td>
+    <td>${esc(ev.task || '')}${ev.label ? ` <span class="muted">/ ${esc(ev.label)}</span>` : ''}</td>
+    <td class="mono">${esc(ev.provider || '')}${ev.model ? ` / ${esc(ev.model)}` : ''}</td>
+    <td class="mono">${esc(cred)}</td>
+    <td><span class="cv-status-badge">${esc(ev.ev)}</span></td>
+    <td>${ev.kind ? `<span class="cx-pill">${esc(ev.kind)}</span>` : ''}</td>
+  </tr>`;
+}
+
+function renderRoutingRows(x) {
+  const r = x.rt || {};
+  const events = [...(r.events || []), ...(x.rtLive || [])].slice(-200);
+  const s = r.summary || {};
+  const inView = (fn) => events.filter(fn).length;
+  // The rotation chip prefers the authoritative key_rotations counter (F2);
+  // counts from the bounded tail are in-view only, never presented as totals.
+  const rotations = x.status?.key_rotations;
+  const chip = (k, v, title) =>
+    `<div class="at-stat"><span class="at-stat-k">${esc(k)}</span><span class="at-stat-v" title="${esc(title)}">${v}</span></div>`;
+  x.q('rt-chips').innerHTML =
+    chip('Rotations', rotations ?? inView((e) => e.ev === 'rotation'),
+      rotations !== undefined ? 'the authoritative key_rotations counter' : 'rotation events in the loaded tail')
+    + chip('Quota pauses', inView((e) => e.ev === 'terminal' && e.kind === 'quota'), 'quota-classified terminals in the loaded tail')
+    + chip('Auth parks', inView((e) => e.ev === 'terminal' && e.kind === 'auth'), 'auth-classified terminals in the loaded tail');
+  x.q('rt-trunc').hidden = !r.truncated;
+  x.q('rt-note').textContent = events.length
+    ? `showing last ${events.length} of ${s.events ?? events.length} events · ${s.served ?? 0} served (${s.served_labeled ?? 0} labeled, ${s.label_missing ?? 0} unknown label)`
+      + (r.unparsed_lines ? ` · ${r.unparsed_lines} unparsed line(s)` : '')
+    : '';
+  x.q('rt-body').innerHTML = events.map(routingRowHtml).join('');
+  show(x.q('rt-empty'), events.length === 0);
+}
+
+async function extrasRouting(x) {
+  const id = x.getRunId();
+  if (!id) { x.rt = null; x.rtLive = []; renderRoutingRows(x); return; }
+  const r = await api(`/api/runs/${encodeURIComponent(id)}/routing`);
+  if (x.getRunId() !== id) return; // the operator opened another run meanwhile
+  x.rt = r;
+  x.rtLive = []; // the file fetch already carries everything the feed delivered
+  renderRoutingRows(x);
+}
+
+// Live rows between fetches: the exploit EventSource's routing markers append
+// to the live side of the open panel; the next file fetch folds them in.
+function routingLiveRow(ev) {
+  const x = liveExtras;
+  if (!x) return;
+  (x.rtLive ||= []).push(ev);
+  if (x.rtLive.length > 200) x.rtLive.shift();
+  if (x.active() === 'routing') renderRoutingRows(x);
+}
+
 // ---- mounts ----------------------------------------------------------------
 
 const detailExtras = makeExtras('#detailView', 'dx', () => state.detailLoadedId);
@@ -6329,6 +6402,7 @@ const liveExtras = makeExtras('#liveView', 'lx', () => state.currentJob?.runId);
 
 // Detail view: called by loadDetail after every (re)load.
 function afterDetailLoaded(id, detail) {
+  detailExtras.status = detail.status;
   extrasRefresh(detailExtras, detail.extras || {});
 }
 
@@ -6343,6 +6417,7 @@ setInterval(async () => {
     // Keep the live PoC list in step with the same fetch, so the finding modal
     // can offer a generated PoC without a second polling loop.
     if (state.currentJob && Array.isArray(d.pocs)) state.currentJob.pocs = d.pocs;
+    liveExtras.status = d.status;
     await extrasRefresh(liveExtras, d.extras || {}, true);
   } catch { /* run dir not there yet */ }
 }, 5000);

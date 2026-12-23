@@ -2002,7 +2002,7 @@ mod lifecycle_tests {
         let c2 = cancel.clone();
         let script_task = script.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move {
+        let mut task = tokio::spawn(async move {
             let args = ["-c", script_task.as_str()];
             let out = run_completed("python3", &args, None, Duration::from_secs(5), &c2).await;
             (out, tokio::time::Instant::now())
@@ -2016,7 +2016,15 @@ mod lifecycle_tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             };
-            tokio::time::timeout(Duration::from_secs(1), wait_pid).await.unwrap()
+            // Startup waits as long as the child lives — only an early exit
+            // fails here. The cancel latency below is measured from flag_at.
+            tokio::select! {
+                res = &mut task => panic!(
+                    "client exited before writing its pid: {:?}",
+                    res.map(|(out, _)| out.map(|_| "ended"))
+                ),
+                pid = wait_pid => pid,
+            }
         };
         let flag_at = tokio::time::Instant::now();
         cancel.store(true, O::Relaxed);

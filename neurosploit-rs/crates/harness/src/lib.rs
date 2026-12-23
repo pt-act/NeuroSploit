@@ -146,6 +146,7 @@ pub mod keypool_health;
 pub mod keypool_schema;
 pub mod keypool_store;
 pub mod keyrotation;
+pub mod routing;
 pub mod threat_actors;
 pub mod toolbox;
 pub mod traces;
