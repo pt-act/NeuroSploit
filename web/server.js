@@ -3024,6 +3024,92 @@ function coerceNumeric(v, field) {
   throw bad();
 }
 
+// ---------------------------------------------------------------------------
+// SEC-003 — interactive stdin gate (the two input routes). One pure classifier
+// over the exact bytes a route would otherwise write; no request-derived byte
+// reaches a REPL child before it. The gate's leading normalization is a
+// superset of the child's rust trim(): the one code point rust trim() strips
+// that JS trimStart() does not (U+0085 NEL) is refused outright, so the child
+// can never dispatch a command the gate classified as free text (WI-01).
+// ---------------------------------------------------------------------------
+
+// Refused outright: every C0 control except tab, plus DEL and NEL. CR/LF past
+// the single trailing wire pair are embedded commands (F-1 smuggling) and are
+// refused here too (implementation PIN 1 — A-STDIN-1 proves it).
+const STDIN_INVALID_CHARS = /[\x00-\x08\x0A-\x1F\x7F\u0085]/;
+
+// C2 — job-route command classes (default-deny). SAFE forwards; DANGEROUS is
+// alias-complete against the rust dispatch arms and needs tier D + strict
+// confirm. 27 tokens / 7 families (implementation PIN 2: + /onboard, the
+// `:752` alias the spec table originally dropped — count fixed 25 → 27).
+const STDIN_SAFE_COMMANDS = new Set([
+  '/pause', '/continue', '/resume', '/stop', '/status', '/agents', '/help',
+]);
+const STDIN_DANGEROUS_COMMANDS = new Set([
+  '/quit', '/q', '/exit',                             // repl.rs:1587
+  '/target', '/url',                                  // repl.rs:785
+  '/proxy', '/burp',                                  // repl.rs:876
+  '/key',                                             // repl.rs:780
+  '/creds',                                           // repl.rs:924
+  '/scope', '/onboard',                               // repl.rs:752
+  '/scope-file', '/scopefile', '/import-scope',        // repl.rs:1001
+  '/authorize', '/inscope-set', '/grant',              // repl.rs:960
+  '/authorization', '/authz', '/program',              // repl.rs:1058
+  '/scope-out', '/outofscope', '/oos', '/exclude',     // repl.rs:1068
+  '/inscope', '/policy',                              // repl.rs:1595
+  '/sandbox',                                         // repl.rs:1231
+]);
+
+// C1 — pure line-shape contract. Strips exactly one trailing LF then exactly
+// one trailing CR (the wire forms: job `line` carries none, session `data`
+// carries one — app.js:3195), carves out the session route's exact ^C, refuses
+// control bytes, then classifies the trimStart()-normalized first token on JS
+// \s. The gate's split class is a superset of the child's (repl.rs:709)
+// minus the refused set, so classification holds for whatever the child sees.
+function classifyStdinLine(raw) {
+  let s = String(raw);
+  if (s.endsWith('\n')) s = s.slice(0, -1);
+  if (s.endsWith('\r')) s = s.slice(0, -1);
+  // C4 — exact ^C is the session SIGINT carve-out, taken before the refusal.
+  if (s === '\x03') return { ok: true, kind: 'interrupt' };
+  if (STDIN_INVALID_CHARS.test(s)) return { refuse: true, status: 400, reason: 'invalid input line' };
+  const trimmed = s.trimStart();
+  if (trimmed === '') return { ok: true, kind: 'empty' };
+  const token = trimmed.split(/\s/, 1)[0];
+  if (token.startsWith('/')) return { ok: true, kind: 'command', token, line: s };
+  return { ok: true, kind: 'text', line: s };
+}
+
+// C2/C4 — per-route verdict: {ok, kind, line, token?} | {ok, noop} |
+// {ok, signal:'SIGINT'} | {refuse, status, reason}.
+function gateStdin(raw, { mode = 'job', tierD = false, confirm = false } = {}) {
+  const r = classifyStdinLine(raw);
+  if (r.refuse) return r;
+  if (r.kind === 'interrupt') {
+    // F-4 — the job route has no signal path (^C there is garbage bytes in a
+    // piped child; the graceful stop is POST …/stop). Only the session route
+    // keeps the exact-^C SIGINT behavior.
+    return mode === 'session'
+      ? { ok: true, signal: 'SIGINT' }
+      : { refuse: true, status: 400, reason: 'invalid input line' };
+  }
+  if (r.kind === 'empty') return { ok: true, noop: true };
+  if (r.kind === 'text') return { ok: true, kind: 'text', line: r.line };
+  // The standalone session route keeps the full command surface by design.
+  if (mode === 'session') return { ok: true, kind: 'command', token: r.token, line: r.line };
+  if (STDIN_SAFE_COMMANDS.has(r.token)) return { ok: true, kind: 'command', token: r.token, line: r.line };
+  if (STDIN_DANGEROUS_COMMANDS.has(r.token)) {
+    if (tierD === true && confirm === true) return { ok: true, kind: 'dangerous', token: r.token, line: r.line };
+    return { refuse: true, status: 400, reason: 'command requires confirmation' };
+  }
+  return { refuse: true, status: 400, reason: 'command not allowed' };
+}
+
+// C5 — audit preview: control-char-free (terminal-safe to render), ≤200 chars.
+function stdinPreview(raw) {
+  return String(raw).replace(/[\x00-\x1F\x7F\u0085]/g, '·').slice(0, 200);
+}
+
 function validateLaunch(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw err400('body: must be a JSON object');
 
@@ -3870,11 +3956,18 @@ function detectKeyViaCli({ key, provider, baseUrl, probeAll }) {
 function readBody(req, max = 5_000_000) {
   return new Promise((resolve, reject) => {
     let data = '';
+    let over = false;
     req.on('data', (c) => {
+      if (over) return;
       data += c;
       if (data.length > max) {
+        over = true;
         reject(Object.assign(new Error('request body too large'), { status: 413 }));
-        req.destroy();
+        // Stop reading without destroying the socket: destroying here races
+        // the 413 response and the client sees a dropped connection instead
+        // of the refusal. The connection is closed after the response since
+        // the body was never fully consumed.
+        req.pause();
       }
     });
     req.on('end', () => {
@@ -4762,7 +4855,25 @@ async function handleRequest(req, res, webAuth) {
         return sendJson(res, 409, { error: 'this job is not an interactive session (host/aitest/skills engagements run non-interactively)' });
       }
       const body = await readBody(req, 65_536);
-      job.child.stdin.write(String(body.line ?? '') + '\n');
+      // SEC-003 — the gate sees the exact bytes the write below would carry,
+      // so a non-string body cannot skip it.
+      const raw = String(body?.line ?? '');
+      const verdict = gateStdin(raw, { mode: 'job', tierD: hasTierD(req), confirm: body?.confirm === true });
+      const peer = req.socket.remoteAddress || '';
+      if (verdict.refuse) {
+        job.push({ type: 'log', line: `[web] stdin refused (${verdict.reason}) peer=${peer} line=${stdinPreview(raw)}` });
+        return sendJson(res, verdict.status, { error: verdict.reason });
+      }
+      if (verdict.noop) return sendJson(res, 200, { ok: true });
+      // C5 — refusals (above), accepted DANGEROUS commands and free text are
+      // feed-logged with peer + sanitized preview; SAFE commands are normal
+      // driving and stay out of the feed.
+      if (verdict.kind === 'dangerous') {
+        job.push({ type: 'log', line: `[web] stdin dangerous ${verdict.token} (confirm:true) peer=${peer} line=${stdinPreview(raw)}` });
+      } else if (verdict.kind === 'text') {
+        job.push({ type: 'log', line: `[web] stdin text peer=${peer} line=${stdinPreview(raw)}` });
+      }
+      job.child.stdin.write(verdict.line + '\n');
       return sendJson(res, 200, { ok: true });
     }
     m = p.match(/^\/api\/exploit\/([^/]+)\/events$/);
@@ -4957,16 +5068,28 @@ async function handleRequest(req, res, webAuth) {
       const body = await readBody(req, 65_536);
       // `data` is raw (whatever the terminal captured); `line` is the older
       // line-oriented form and still gets its newline appended here.
-      const raw = body.data != null ? String(body.data) : String(body.line ?? '') + '\n';
+      const raw = body?.data != null ? String(body.data) : String(body?.line ?? '') + '\n';
+      // SEC-003 — line-shape contract + exact interrupt only (no command
+      // allowlist here: the session route is the general-purpose REPL terminal).
+      const verdict = gateStdin(raw, { mode: 'session' });
+      const peer = req.socket.remoteAddress || '';
+      if (verdict.refuse) {
+        const note = `[web] stdin refused (${verdict.reason}) peer=${peer} line=${stdinPreview(raw)}`;
+        session.push(`\r\n\x1b[31m${note}\x1b[0m\r\n`);
+        console.warn(note);
+        return sendJson(res, verdict.status, { error: verdict.reason });
+      }
       // Ctrl-C over a pipe is not a signal — nothing turns byte 0x03 into
       // SIGINT when there is no tty in between, so the interrupt has to be
-      // delivered explicitly or it would silently do nothing.
-      if (raw.includes('\x03')) {
+      // delivered explicitly or it would silently do nothing. C4: only the
+      // exact byte is an interrupt; ^C embedded in text is refused above.
+      if (verdict.signal === 'SIGINT') {
         session.child.kill('SIGINT');
         return sendJson(res, 200, { ok: true, signalled: 'SIGINT' });
       }
+      if (verdict.noop) return sendJson(res, 200, { ok: true });
       if (!session.child.stdin.writable) return sendJson(res, 409, { error: 'session has ended' });
-      session.child.stdin.write(raw);
+      session.child.stdin.write(verdict.line + '\n');
       return sendJson(res, 200, { ok: true });
     }
     m = p.match(/^\/api\/repl\/([^/]+)\/stop$/);
@@ -6441,5 +6564,7 @@ module.exports = {
   // SEC-023 launch-path seams: authArgs/sanitizeLaunch round-trip (A-RESUME-1)
   // and the buildScopeYaml golden (A-WEB-SCOPE-1).
   authArgs, sanitizeLaunch, buildScopeYaml,
+  // SEC-003 stdin gate seam for direct unit tests (A-STDIN-9).
+  gateStdin, classifyStdinLine,
   confinePath, __resetConfineRoots, tempMaterialDir, cleanupJobTemp,
 };
