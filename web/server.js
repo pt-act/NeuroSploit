@@ -4335,8 +4335,14 @@ async function serveRunAsset(req, res, id, rest) {
     const realDir = await fsp.realpath(dir);
     if (realFull !== realDir && !realFull.startsWith(realDir + path.sep)) { res.writeHead(403); res.end(); return; }
     const data = await fsp.readFile(realFull);
-    const ext = path.extname(realFull);
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    // SEC-006 (C1): every run asset is a neutral download — target-derived
+    // bytes (report.html, SVG, pocs/) must never render on the console origin.
+    // nosniff + CSP ride the global applySecurityHeaders; the filename is the
+    // c2 payload route's sanitized basename, subdirectory deliberately dropped.
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${path.basename(rest).replace(/[^a-zA-Z0-9_.-]/g, '_')}"`,
+    });
     res.end(data);
   } catch {
     res.writeHead(404);
@@ -6128,7 +6134,7 @@ async function handleRequest(req, res, webAuth) {
       const body = await readBody(req);
       const item = await withConfigLock('repos', async () => {
         const repos = await readConfig('repos');
-        const entry = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
+        const entry = { ...body, id: crypto.randomUUID(), createdAt: new Date().toISOString() };
         repos.push(entry);
         await writeConfig('repos', repos);
         return entry;
@@ -6151,7 +6157,7 @@ async function handleRequest(req, res, webAuth) {
       const body = await readBody(req);
       const item = await withConfigLock('domains', async () => {
         const domains = await readConfig('domains');
-        const entry = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
+        const entry = { ...body, id: crypto.randomUUID(), createdAt: new Date().toISOString() };
         domains.push(entry);
         await writeConfig('domains', domains);
         return entry;
@@ -6174,7 +6180,7 @@ async function handleRequest(req, res, webAuth) {
       const body = await readBody(req);
       const item = await withConfigLock('networks', async () => {
         const networks = await readConfig('networks');
-        const entry = { id: crypto.randomUUID(), ...body, createdAt: new Date().toISOString() };
+        const entry = { ...body, id: crypto.randomUUID(), createdAt: new Date().toISOString() };
         networks.push(entry);
         await writeConfig('networks', networks);
         return entry;

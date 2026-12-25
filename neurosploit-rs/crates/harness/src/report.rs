@@ -46,7 +46,22 @@ fn sev_color(s: &str) -> &'static str {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+/// `esc()` for quoted attribute contexts: the five escapes, then numeric
+/// entities for ASCII controls, which would otherwise ride raw inside an
+/// attribute value.
+fn attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in esc(s).chars() {
+        if (c as u32) < 0x20 || c as u32 == 0x7F {
+            out.push_str(&format!("&#x{:x};", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Render an HTML report for the validated findings — same design language as
@@ -322,7 +337,7 @@ pub fn html_with_pocs(target: &str, findings: &[Finding], meta: &EngagementMeta,
                     let names = poc_scripts(f, &available_pocs);
                     if names.is_empty() { String::new() } else {
                         let items: String = names.iter()
-                            .map(|n| format!("<li><a href=\"pocs/{n}\"><code>pocs/{n}</code></a></li>", n = esc(n)))
+                            .map(|n| format!("<li><a href=\"pocs/{a}\"><code>pocs/{e}</code></a></li>", a = attr(n), e = esc(n)))
                             .collect();
                         format!("<h4>Runnable script (extra)</h4><p class=hint>The steps above are the proof; this script automates them.</p><ul class=pocs>{items}</ul>")
                     }
@@ -332,7 +347,7 @@ pub fn html_with_pocs(target: &str, findings: &[Finding], meta: &EngagementMeta,
                 shots = if f.screenshots.is_empty() { String::new() } else {
                     let imgs: String = f.screenshots.iter()
                         .map(|p| format!("<figure class=shot><img src=\"{}\" alt=\"proof for {}\"><figcaption>{}</figcaption></figure>",
-                            esc(p), esc(&f.title), esc(p))).collect();
+                            attr(p), attr(&f.title), esc(p))).collect();
                     format!("<h4>Proof screenshots</h4><div class=shots>{imgs}</div>")
                 },
                 review = "",
@@ -1512,6 +1527,63 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&js).unwrap();
         assert_eq!(v["summary"]["needs_review"], 1);
         assert_eq!(v["summary"]["confirmed"], 0);
+    }
+
+    #[test]
+    fn esc_encodes_quotes_exactly() {
+        assert_eq!(esc("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&#39;f");
+        // Benign path/punctuation chars pass through untouched.
+        assert_eq!(esc("pocs/z.png / . : - _ and space"), "pocs/z.png / . : - _ and space");
+    }
+
+    #[test]
+    fn attr_encodes_quotes_and_controls_exactly() {
+        assert_eq!(attr("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&#39;f");
+        assert_eq!(attr("pocs/z.png / . : - _ and space"), "pocs/z.png / . : - _ and space");
+        assert_eq!(attr("\0"), "&#x0;");
+        assert_eq!(attr("\u{7f}"), "&#x7f;");
+        assert_eq!(attr("x\u{1}y"), "x&#x1;y");
+        assert_eq!(attr("x\" onerror=alert(1) y='\u{0}\u{7f}"), "x&quot; onerror=alert(1) y=&#39;&#x0;&#x7f;");
+        // Provable invariant: no raw markup/quote char and no ASCII control survives.
+        for payload in ["x\" onerror=alert(1) y=\"", "' onclick=alert(1) x='", "\"><script>alert(1)</script>", "x\u{0}\u{1f}\u{7f}y"] {
+            let out = attr(payload);
+            assert!(!out.chars().any(|c| matches!(c, '<' | '>' | '"' | '\'')), "no raw markup/quote char in {out:?}");
+            assert!(!out.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7F), "no raw control in {out:?}");
+        }
+    }
+
+    #[test]
+    fn report_html_neutralizes_hostile_screenshot_paths() {
+        let hostile = "x\" onerror=alert(1) y=\"";
+        let f = Finding {
+            title: "Reflected XSS".into(),
+            severity: "High".into(),
+            payload: hostile.into(),
+            screenshots: vec![hostile.into()],
+            ..Default::default()
+        };
+        let meta = EngagementMeta { asset: "Juice Shop".into(), ..Default::default() };
+        let html = html_with_pocs("http://t", &[f], &meta, &[hostile.to_string()]);
+        let img_golden = "<figure class=shot><img src=\"x&quot; onerror=alert(1) y=&quot;\" alt=\"proof for Reflected XSS\"><figcaption>x&quot; onerror=alert(1) y=&quot;</figcaption></figure>";
+        assert!(html.contains(img_golden), "hostile screenshot path renders through attr() exactly");
+        let link_golden = "<li><a href=\"pocs/x&quot; onerror=alert(1) y=&quot;\"><code>pocs/x&quot; onerror=alert(1) y=&quot;</code></a></li>";
+        assert!(html.contains(link_golden), "hostile poc name renders through attr() in the href exactly");
+        assert!(!html.contains(hostile), "no raw-quote breakout survives");
+
+        // Attr matrix: each payload renders the exact golden encoding in src.
+        let matrix: &[(&str, &str)] = &[
+            ("x\" onerror=alert(1) y=\"", "x&quot; onerror=alert(1) y=&quot;"),
+            ("' onclick=alert(1) x='", "&#39; onclick=alert(1) x=&#39;"),
+            ("\"><script>alert(1)</script>", "&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"),
+            ("x\u{0}y.png", "x&#x0;y.png"),
+        ];
+        for &(payload, golden) in matrix {
+            let f = Finding { title: "Proof".into(), severity: "High".into(), screenshots: vec![payload.into()], ..Default::default() };
+            let html = html_with_pocs("http://t", &[f], &meta, &[]);
+            let expected = format!("<img src=\"{golden}\" alt=\"proof for Proof\">");
+            assert!(html.contains(&expected), "golden for {payload:?}: {expected}");
+            assert!(!html.contains(&format!("src=\"{payload}\"")), "raw payload absent in src for {payload:?}");
+        }
     }
 }
 
