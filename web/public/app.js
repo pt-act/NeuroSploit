@@ -6711,37 +6711,6 @@ async function loadIssues() {
   } catch (e) { tableBody.innerHTML = `<div class="empty-state">Failed to load: ${esc(e.message)}</div>`; }
 }
 
-async function loadRepos() {
-  const body = $('#reposBody');
-  if (!body) return;
-  try {
-    const repos = await api('/api/config/repos');
-    if (!repos.length) { body.innerHTML = '<div class="empty-state">No repositories connected yet. Click <strong>+ Add Repository</strong> to connect one.</div>'; return; }
-    body.innerHTML = '<div class="config-grid">' + repos.map(r => `<div class="config-card">
-      <div class="config-card-title">${esc(r.name || r.url)}</div>
-      <div class="config-card-desc">${esc(r.description || r.url)}</div>
-      <div class="config-card-meta">${esc(r.provider || 'git')} · ${esc(r.branch || 'main')}</div>
-      <div class="config-card-actions"><button class="btn btn-danger" onclick="deleteRepo(${jsq(r.id)})">Remove</button></div>
-    </div>`).join('') + '</div>';
-  } catch { body.innerHTML = '<div class="empty-state">No repositories connected yet. Click <strong>+ Add Repository</strong> to connect one.</div>'; }
-}
-
-async function loadDomains() {
-  const body = $('#domainsBody');
-  if (!body) return;
-  try {
-    const domains = await api('/api/config/domains');
-    if (!domains.length) { body.innerHTML = '<div class="empty-state">No domains configured yet. Click <strong>+ Add Domain</strong> to add one.</div>'; return; }
-    const typeLabel = { web: 'Web', api: 'API', llm: 'LLM', mobile: 'Mobile', other: 'Other' };
-    body.innerHTML = '<div class="config-grid">' + domains.map(d => `<div class="config-card">
-      <div class="config-card-title">${esc(d.domain)}</div>
-      <div class="config-card-desc">${esc(d.description || 'Target domain')}</div>
-      <div class="config-card-meta">${esc(typeLabel[d.type] || d.type || 'Web')} · ${d.subdomains ? d.subdomains.length + ' subdomains' : 'No subdomains'} · ${esc(d.scope || 'in-scope')}</div>
-      <div class="config-card-actions"><button class="btn btn-danger" onclick="deleteDomain(${jsq(d.id)})">Remove</button></div>
-    </div>`).join('') + '</div>';
-  } catch { body.innerHTML = '<div class="empty-state">No domains configured yet. Click <strong>+ Add Domain</strong> to add one.</div>'; }
-}
-
 // ---------------------------------------------------------------------------
 // Projects / organisations — group every run of one target together.
 // ---------------------------------------------------------------------------
@@ -6935,21 +6904,6 @@ function openProjectRuns(projectId, projects, allRuns, matchFn) {
   openModal('#projectRunsModal');
 }
 
-async function loadNetworks() {
-  const body = $('#networksBody');
-  if (!body) return;
-  try {
-    const nets = await api('/api/config/networks');
-    if (!nets.length) { body.innerHTML = '<div class="empty-state">No networks configured yet. Click <strong>+ Add Network</strong> to add one.</div>'; return; }
-    body.innerHTML = '<div class="config-grid">' + nets.map(n => `<div class="config-card">
-      <div class="config-card-title">${esc(n.name || n.cidr)}</div>
-      <div class="config-card-desc">${esc(n.description || n.cidr)}</div>
-      <div class="config-card-meta">${esc(n.cidr)} · ${esc(n.transport || 'direct')}</div>
-      <div class="config-card-actions"><button class="btn btn-danger" onclick="deleteNetwork(${jsq(n.id)})">Remove</button></div>
-    </div>`).join('') + '</div>';
-  } catch { body.innerHTML = '<div class="empty-state">No networks configured yet. Click <strong>+ Add Network</strong> to add one.</div>'; }
-}
-
 async function loadIntegrations() {
   const body = $('#integrationsBody');
   if (!body) return;
@@ -6972,152 +6926,18 @@ async function loadIntegrations() {
         <div class="config-card-title">${esc(c.name)}</div>
         <div class="config-card-desc">${esc(c.desc)}</div>
         <div class="config-card-meta"><span class="integration-dot ${on ? 'connected' : 'disconnected'}"></span> ${on ? 'Connected' : 'Not configured'}</div>
-        <div class="config-card-actions"><button class="btn" onclick="configureIntegration('${c.id}')">${on ? 'Configure' : 'Connect'}</button></div>
+        <div class="config-card-actions"><button class="btn" data-int="${esc(c.id)}">${on ? 'Configure' : 'Connect'}</button></div>
       </div>`;
     }).join('') + '</div>';
+    // Bound once — this loader re-runs on every view switch.
+    if (!body.dataset.wired) {
+      body.dataset.wired = '1';
+      body.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-int]');
+        if (b) configureIntegration(b.dataset.int);
+      });
+    }
   } catch { body.innerHTML = '<div class="empty-state">Failed to load integrations.</div>'; }
-}
-
-async function loadSettings() {
-  const body = $('#settingsBody');
-  if (!body) return;
-  try {
-    const cfg = await api('/api/config/settings');
-    body.innerHTML = `<div class="config-grid">
-      <div class="config-card">
-        <div class="config-card-title">General</div>
-        <div class="form-group"><label>Default model</label><select id="settingModel">
-          <option value="">Select model...</option>
-          <optgroup label="Anthropic">
-            <option value="anthropic:claude-opus-5-5"${cfg.defaultModel==='anthropic:claude-opus-5-5'?' selected':''}>claude-opus-5-5</option>
-            <option value="anthropic:claude-mythos-5-1"${cfg.defaultModel==='anthropic:claude-mythos-5-1'?' selected':''}>claude-mythos-5-1</option>
-            <option value="anthropic:claude-opus-5"${cfg.defaultModel==='anthropic:claude-opus-5'?' selected':''}>claude-opus-5</option>
-            <option value="anthropic:claude-sonnet-5"${cfg.defaultModel==='anthropic:claude-sonnet-5'?' selected':''}>claude-sonnet-5</option>
-            <option value="anthropic:claude-fable-5-1"${cfg.defaultModel==='anthropic:claude-fable-5-1'?' selected':''}>claude-fable-5-1</option>
-            <option value="anthropic:claude-opus-4-8"${cfg.defaultModel==='anthropic:claude-opus-4-8'?' selected':''}>claude-opus-4-8</option>
-            <option value="anthropic:claude-opus-4-6"${cfg.defaultModel==='anthropic:claude-opus-4-6'?' selected':''}>claude-opus-4-6</option>
-            <option value="anthropic:claude-sonnet-4-6"${cfg.defaultModel==='anthropic:claude-sonnet-4-6'?' selected':''}>claude-sonnet-4-6</option>
-            <option value="anthropic:claude-haiku-4-5"${cfg.defaultModel==='anthropic:claude-haiku-4-5'?' selected':''}>claude-haiku-4-5</option>
-          </optgroup>
-          <optgroup label="OpenAI">
-            <option value="openai:gpt-6-astra"${cfg.defaultModel==='openai:gpt-6-astra'?' selected':''}>gpt-6-astra</option>
-            <option value="openai:gpt-6-sol"${cfg.defaultModel==='openai:gpt-6-sol'?' selected':''}>gpt-6-sol</option>
-            <option value="openai:gpt-6-luna"${cfg.defaultModel==='openai:gpt-6-luna'?' selected':''}>gpt-6-luna</option>
-            <option value="openai:gpt-5.6-sol"${cfg.defaultModel==='openai:gpt-5.6-sol'?' selected':''}>gpt-5.6-sol</option>
-            <option value="openai:gpt-5.6-terra"${cfg.defaultModel==='openai:gpt-5.6-terra'?' selected':''}>gpt-5.6-terra</option>
-            <option value="openai:gpt-5.6-luna"${cfg.defaultModel==='openai:gpt-5.6-luna'?' selected':''}>gpt-5.6-luna</option>
-            <option value="openai:gpt-5.5"${cfg.defaultModel==='openai:gpt-5.5'?' selected':''}>gpt-5.5</option>
-            <option value="openai:gpt-5.4"${cfg.defaultModel==='openai:gpt-5.4'?' selected':''}>gpt-5.4</option>
-            <option value="openai:gpt-5.4-mini"${cfg.defaultModel==='openai:gpt-5.4-mini'?' selected':''}>gpt-5.4-mini</option>
-            <option value="openai:gpt-5.3-codex"${cfg.defaultModel==='openai:gpt-5.3-codex'?' selected':''}>gpt-5.3-codex</option>
-            <option value="openai:gpt-5.2"${cfg.defaultModel==='openai:gpt-5.2'?' selected':''}>gpt-5.2</option>
-            <option value="openai:gpt-5.1"${cfg.defaultModel==='openai:gpt-5.1'?' selected':''}>gpt-5.1</option>
-            <option value="openai:gpt-5.1-codex"${cfg.defaultModel==='openai:gpt-5.1-codex'?' selected':''}>gpt-5.1-codex</option>
-            <option value="openai:o4"${cfg.defaultModel==='openai:o4'?' selected':''}>o4</option>
-          </optgroup>
-          <optgroup label="xAI">
-            <option value="xai:grok-4.7"${cfg.defaultModel==='xai:grok-4.7'?' selected':''}>grok-4.7</option>
-            <option value="xai:grok-4.5"${cfg.defaultModel==='xai:grok-4.5'?' selected':''}>grok-4.5</option>
-            <option value="xai:grok-4"${cfg.defaultModel==='xai:grok-4'?' selected':''}>grok-4</option>
-            <option value="xai:grok-4-fast"${cfg.defaultModel==='xai:grok-4-fast'?' selected':''}>grok-4-fast</option>
-          </optgroup>
-          <optgroup label="Google">
-            <option value="google:gemini-3-pro"${cfg.defaultModel==='google:gemini-3-pro'?' selected':''}>gemini-3-pro</option>
-            <option value="google:gemini-3.8-flash"${cfg.defaultModel==='google:gemini-3.8-flash'?' selected':''}>gemini-3.8-flash</option>
-            <option value="google:gemini-2.5-pro"${cfg.defaultModel==='google:gemini-2.5-pro'?' selected':''}>gemini-2.5-pro</option>
-            <option value="google:gemini-2.5-flash"${cfg.defaultModel==='google:gemini-2.5-flash'?' selected':''}>gemini-2.5-flash</option>
-          </optgroup>
-          <optgroup label="DeepSeek">
-            <option value="deepseek:deepseek-v4-pro"${cfg.defaultModel==='deepseek:deepseek-v4-pro'?' selected':''}>deepseek-v4-pro</option>
-            <option value="deepseek:deepseek-flash"${cfg.defaultModel==='deepseek:deepseek-flash'?' selected':''}>deepseek-flash</option>
-            <option value="deepseek:deepseek-reasoner"${cfg.defaultModel==='deepseek:deepseek-reasoner'?' selected':''}>deepseek-reasoner</option>
-            <option value="deepseek:deepseek-chat"${cfg.defaultModel==='deepseek:deepseek-chat'?' selected':''}>deepseek-chat</option>
-          </optgroup>
-          <optgroup label="Mistral">
-            <option value="mistral:mistral-large-latest"${cfg.defaultModel==='mistral:mistral-large-latest'?' selected':''}>mistral-large-latest</option>
-            <option value="mistral:codestral-latest"${cfg.defaultModel==='mistral:codestral-latest'?' selected':''}>codestral-latest</option>
-          </optgroup>
-          <optgroup label="Qwen">
-            <option value="qwen:qwen3.8-max"${cfg.defaultModel==='qwen:qwen3.8-max'?' selected':''}>qwen3.8-max</option>
-            <option value="qwen:qwen3.8-omni-flash"${cfg.defaultModel==='qwen:qwen3.8-omni-flash'?' selected':''}>qwen3.8-omni-flash</option>
-            <option value="qwen:qwen-max"${cfg.defaultModel==='qwen:qwen-max'?' selected':''}>qwen-max</option>
-            <option value="qwen:qwen2.5-coder-32b-instruct"${cfg.defaultModel==='qwen:qwen2.5-coder-32b-instruct'?' selected':''}>qwen2.5-coder-32b-instruct</option>
-            <option value="qwen:qwq-plus"${cfg.defaultModel==='qwen:qwq-plus'?' selected':''}>qwq-plus</option>
-          </optgroup>
-          <optgroup label="Z.ai">
-            <option value="zai:glm-5.3"${cfg.defaultModel==='zai:glm-5.3'?' selected':''}>glm-5.3</option>
-            <option value="zai:glm-5.2"${cfg.defaultModel==='zai:glm-5.2'?' selected':''}>glm-5.2</option>
-            <option value="zai:glm-5.1"${cfg.defaultModel==='zai:glm-5.1'?' selected':''}>glm-5.1</option>
-            <option value="zai:glm-5.3-flashx"${cfg.defaultModel==='zai:glm-5.3-flashx'?' selected':''}>glm-5.3-flashx</option>
-            <option value="zai:glm-4.6"${cfg.defaultModel==='zai:glm-4.6'?' selected':''}>glm-4.6</option>
-          </optgroup>
-          <optgroup label="Moonshot">
-            <option value="moonshot:kimi-k3"${cfg.defaultModel==='moonshot:kimi-k3'?' selected':''}>kimi-k3</option>
-            <option value="moonshot:kimi-k2"${cfg.defaultModel==='moonshot:kimi-k2'?' selected':''}>kimi-k2</option>
-            <option value="moonshot:moonshot-v1-128k"${cfg.defaultModel==='moonshot:moonshot-v1-128k'?' selected':''}>moonshot-v1-128k</option>
-            <option value="moonshot:moonshot-v1-32k"${cfg.defaultModel==='moonshot:moonshot-v1-32k'?' selected':''}>moonshot-v1-32k</option>
-          </optgroup>
-          <optgroup label="Groq">
-            <option value="groq:llama-3.3-70b-versatile"${cfg.defaultModel==='groq:llama-3.3-70b-versatile'?' selected':''}>llama-3.3-70b-versatile</option>
-            <option value="groq:qwen-2.5-coder-32b"${cfg.defaultModel==='groq:qwen-2.5-coder-32b'?' selected':''}>qwen-2.5-coder-32b</option>
-          </optgroup>
-          <optgroup label="Ollama">
-            <option value="ollama:qwen2.5-coder:32b"${cfg.defaultModel==='ollama:qwen2.5-coder:32b'?' selected':''}>qwen2.5-coder:32b</option>
-            <option value="ollama:qwq:32b"${cfg.defaultModel==='ollama:qwq:32b'?' selected':''}>qwq:32b</option>
-            <option value="ollama:deepseek-r1:32b"${cfg.defaultModel==='ollama:deepseek-r1:32b'?' selected':''}>deepseek-r1:32b</option>
-            <option value="ollama:llama3.3:70b"${cfg.defaultModel==='ollama:llama3.3:70b'?' selected':''}>llama3.3:70b</option>
-          </optgroup>
-        </select></div>
-        <div class="form-group"><label>Default environment</label><select id="settingEnv">
-          <option value="lab" ${cfg.environment === 'lab' ? 'selected' : ''}>Lab</option>
-          <option value="development" ${cfg.environment === 'development' ? 'selected' : ''}>Development</option>
-          <option value="staging" ${cfg.environment === 'staging' ? 'selected' : ''}>Staging</option>
-          <option value="production" ${!cfg.environment || cfg.environment === 'production' ? 'selected' : ''}>Production</option>
-        </select></div>
-        <div class="form-group"><label>TypeSafe</label><select id="settingTypesafe">
-          <option value="auto" ${!cfg.typesafe || cfg.typesafe === 'auto' ? 'selected' : ''}>Auto</option>
-          <option value="on" ${cfg.typesafe === 'on' ? 'selected' : ''}>On</option>
-          <option value="off" ${cfg.typesafe === 'off' ? 'selected' : ''}>Off</option>
-        </select></div>
-        <div class="config-card-actions"><button class="btn btn-accent" onclick="saveSettings()">Save</button></div>
-      </div>
-      <div class="config-card">
-        <div class="config-card-title">Network</div>
-        <div class="form-group"><label>Default transport</label><input type="text" id="settingTransport" value="${esc(cfg.transport || '')}" placeholder="direct / socks5://host:port" /></div>
-        <div class="form-group"><label>OOB domain</label><input type="text" id="settingOob" value="${esc(cfg.oobDomain || '')}" placeholder="oob.yourdomain.com" /></div>
-        <div class="form-group"><label>Intercept proxy</label><input type="text" id="settingIntercept" value="${esc(cfg.intercept || '')}" placeholder="burp / caido / http://host:port" /></div>
-        <div class="config-card-actions"><button class="btn btn-accent" onclick="saveSettings()">Save</button></div>
-      </div>
-      <div class="config-card">
-        <div class="config-card-title">Reactive Engine</div>
-        <div class="form-group"><label>Default autonomy</label><select id="settingAutonomy">
-          <option value="cautious" ${cfg.autonomy === 'cautious' ? 'selected' : ''}>Cautious</option>
-          <option value="standard" ${!cfg.autonomy || cfg.autonomy === 'standard' ? 'selected' : ''}>Standard</option>
-          <option value="aggressive" ${cfg.autonomy === 'aggressive' ? 'selected' : ''}>Aggressive</option>
-          <option value="full" ${cfg.autonomy === 'full' ? 'selected' : ''}>Full</option>
-        </select></div>
-        <div class="form-group"><label>Default MCP profile</label><select id="settingMcpProfile">
-          <option value="" ${!cfg.mcpProfile ? 'selected' : ''}>Auto</option>
-          <option value="web" ${cfg.mcpProfile === 'web' ? 'selected' : ''}>Web</option>
-          <option value="mobile-android" ${cfg.mcpProfile === 'mobile-android' ? 'selected' : ''}>Mobile Android</option>
-          <option value="mobile-ios" ${cfg.mcpProfile === 'mobile-ios' ? 'selected' : ''}>Mobile iOS</option>
-          <option value="binary" ${cfg.mcpProfile === 'binary' ? 'selected' : ''}>Binary Analysis</option>
-          <option value="burp" ${cfg.mcpProfile === 'burp' ? 'selected' : ''}>Burp Suite</option>
-        </select></div>
-        <div class="form-group"><label>Reactive engine default</label><select id="settingReactive">
-          <option value="off" ${!cfg.reactive || cfg.reactive === 'off' ? 'selected' : ''}>Off (phased pipeline)</option>
-          <option value="on" ${cfg.reactive === 'on' ? 'selected' : ''}>On (event-driven)</option>
-        </select></div>
-        <div class="config-card-actions"><button class="btn btn-accent" onclick="saveSettings()">Save</button></div>
-      </div>
-      <div class="config-card">
-        <div class="config-card-title">LLM Provider Keys</div>
-        <div class="config-card-desc">API keys for the LLMs that run engagements. Kept in server memory only, never written to disk.</div>
-        <div class="config-card-actions"><button class="btn btn-accent" id="btnOpenProviderKeys">Config</button></div>
-      </div>
-    </div>`;
-    $('#btnOpenProviderKeys')?.addEventListener('click', () => openProviderKeysModal());
-  } catch { body.innerHTML = '<div class="empty-state">Failed to load settings.</div>'; }
 }
 
 function deleteRepo(id) { api(`/api/config/repos/${id}`, { method: 'DELETE' }).then(() => loadRepos()).catch(e => toast(e.message, 'error')); }
@@ -7368,15 +7188,15 @@ async function openProviderKeysModal() {
       <div class="modal" style="max-width:620px">
         <div class="modal-head">
           <div><div class="title">LLM Provider Keys</div><span class="modal-sub">API keys for engagements. Kept in server memory only.</span></div>
-          <button class="icon-btn" onclick="$('#providerKeysModal').hidden=true">✕</button>
+          <button class="icon-btn" data-close aria-label="Close">✕</button>
         </div>
         <div class="modal-body" id="providerKeysModalBody" style="max-height:60vh;overflow-y:auto"></div>
-        <div class="modal-foot"><button class="btn btn-accent" onclick="$('#providerKeysModal').hidden=true">Done</button></div>
+        <div class="modal-foot"><button class="btn btn-accent" data-close>Done</button></div>
       </div></div>`);
     existing = $('#providerKeysModal');
     // Created lazily after the global modal-close wiring runs, so bind its
     // click-outside close here (the Escape path finds it by id at keydown).
-    existing.addEventListener('click', (e) => { if (e.target === existing) closeModal('#providerKeysModal'); });
+    existing.addEventListener('click', (e) => { if (e.target === existing || e.target.closest('[data-close]')) closeModal('#providerKeysModal'); });
   }
   const body = $('#providerKeysModalBody');
   body.innerHTML = state.providers.map((p) => {
@@ -8025,8 +7845,7 @@ async function detectAndSaveKey() {
 }
 
 // ---- settings: built from the server's catalog ------------------------------
-// eslint-disable-next-line no-func-assign
-loadSettings = async function loadSettingsV5() {
+async function loadSettings() {
   const body = $('#settingsBody');
   if (!body) return;
   try {
@@ -8193,7 +8012,7 @@ loadSettings = async function loadSettingsV5() {
     $('#btnDeleteAllRuns').addEventListener('click', deleteAllRuns);
     refreshNeo4j();
   } catch { body.innerHTML = '<div class="empty-state"><b>Couldn’t load settings</b>Check that the server is running.</div>'; }
-};
+}
 
 async function refreshNeo4j() {
   const pill = $('#neo4jPill');
@@ -9580,7 +9399,7 @@ syncWizardScopeCard();
 
 // ---- Assets pages: rows with a "Test" action and real empty states --------------
 function assetRows(items, cfg) {
-  if (!items.length) return `<div class="empty-state"><b>${esc(cfg.emptyTitle)}</b>${esc(cfg.emptyText)}<button class="btn btn-primary" style="margin-top:14px" onclick="$('${cfg.addBtn}').click()">${esc(cfg.addLabel)}</button></div>`;
+  if (!items.length) return `<div class="empty-state"><b>${esc(cfg.emptyTitle)}</b>${esc(cfg.emptyText)}<button class="btn btn-primary" style="margin-top:14px" data-add="${esc(cfg.addBtn)}">${esc(cfg.addLabel)}</button></div>`;
   return `<div class="as-rows">${items.map((it) => `<div class="as-row">
     <span class="as-ico">${cfg.icon}</span>
     <div class="as-main"><b>${esc(it.title)}</b><span>${esc(it.sub)}</span></div>
@@ -9592,35 +9411,26 @@ function assetRows(items, cfg) {
 function wireAssetRows(body, items, del, test) {
   $$('[data-as-test]', body).forEach((b) => b.addEventListener('click', () => test(items.find((i) => i.id === b.dataset.asTest))));
   $$('[data-as-del]', body).forEach((b) => b.addEventListener('click', () => { if (confirm('Remove this asset? Runs are kept.')) del(b.dataset.asDel); }));
+  $$('[data-add]', body).forEach((b) => b.addEventListener('click', () => $(b.dataset.add).click()));
 }
 const ICO_GLOBE = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c3 2.6 3 14.4 0 17M12 3.5c-3 2.6-3 14.4 0 17"/></svg>';
 const ICO_NET = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5.5" r="2"/><circle cx="5.5" cy="18.5" r="2"/><circle cx="18.5" cy="18.5" r="2"/><path d="M12 7.5v4M12 11.5l-5.2 5.4M12 11.5l5.2 5.4"/></svg>';
 const ICO_REPO = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5.5l-3 13"/></svg>';
-// eslint-disable-next-line no-func-assign
-loadDomains = async function () {
+async function loadDomains() {
   const body = $('#domainsBody'); if (!body) return;
   const list = await api('/api/config/domains').catch(() => []);
   const TYPE = { web: 'Web app', api: 'API', llm: 'LLM', mobile: 'Mobile backend', other: 'Other' };
   const items = list.map((d) => ({ id: d.id, title: d.domain, sub: d.description || 'Subdomains are discovered during the test', tags: [TYPE[d.type] || 'Web app', d.scope === 'observe-only' ? 'Recon only' : 'In scope'], raw: d }));
   body.innerHTML = assetRows(items, { icon: ICO_GLOBE, emptyTitle: 'No domains yet', emptyText: 'Add the domains you are allowed to test. Subdomains are discovered automatically.', addBtn: '#btnAddDomain', addLabel: 'Add domain' });
   wireAssetRows(body, items, deleteDomain, (it) => newPentest(it.raw.type === 'llm' ? 'aitest' : 'run', /^https?:/.test(it.title) ? it.title : `https://${it.title}`));
-};
-// eslint-disable-next-line no-func-assign
-loadNetworks = async function () {
+}
+async function loadNetworks() {
   const body = $('#networksBody'); if (!body) return;
   const list = await api('/api/config/networks').catch(() => []);
   const items = list.map((n) => ({ id: n.id, title: n.name || n.cidr, sub: n.name ? n.cidr : (n.description || ''), tags: [n.transport ? `via ${n.transport}` : 'Direct'], raw: n }));
   body.innerHTML = assetRows(items, { icon: ICO_NET, emptyTitle: 'No networks yet', emptyText: 'Add internal ranges or hosts, and how this machine reaches them.', addBtn: '#btnAddNetwork', addLabel: 'Add network' });
   wireAssetRows(body, items, deleteNetwork, (it) => { newPentest('network', it.raw.cidr); if (it.raw.transport) state.authz.transport = it.raw.transport; });
-};
-// eslint-disable-next-line no-func-assign
-loadRepos = async function () {
-  const body = $('#reposBody'); if (!body) return;
-  const list = await api('/api/config/repos').catch(() => []);
-  const items = list.map((r) => ({ id: r.id, title: r.name || r.url, sub: r.name ? r.url : (r.description || ''), tags: [r.branch || 'main'], raw: r }));
-  body.innerHTML = assetRows(items, { icon: ICO_REPO, emptyTitle: 'No repositories yet', emptyText: 'Add a GitHub/GitLab URL, owner/repo or a local path for white-box and grey-box tests.', addBtn: '#btnAddRepo', addLabel: 'Add repository' });
-  wireAssetRows(body, items, deleteRepo, (it) => newPentest('whitebox', it.raw.url));
-};
+}
 
 // ---- Settings: subscriptions as a compact card + modal --------------------------
 const _loadSettingsSubModal = loadSettings;
@@ -10005,8 +9815,7 @@ function contStatus(e) {
   return map[e.status] || [e.status, 'off'];
 }
 
-// eslint-disable-next-line no-func-assign
-loadRepos = async function () {
+async function loadRepos() {
   const body = $('#reposBody'); if (!body) return;
   const [list, cont] = await Promise.all([api('/api/config/repos').catch(() => []), api('/api/continuous').catch(() => ({ repos: {}, events: [] }))]);
   state.cont = cont;
@@ -10070,7 +9879,7 @@ loadRepos = async function () {
   $$('[data-cont-run]', body).forEach((b) => b.addEventListener('click', () => openRun({ id: b.dataset.contRun })));
   clearTimeout(state.contTimer);
   if (!$('#reposView').hidden && (cont.running || cont.queued)) state.contTimer = setTimeout(loadRepos, 8000);
-};
+}
 
 function openContSettings(repo) {
   if (!repo) return;
