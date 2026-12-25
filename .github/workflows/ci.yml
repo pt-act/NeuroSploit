@@ -49,8 +49,7 @@ jobs:
         include:
           - { os: ubuntu-22.04, label: linux-x64 }
           # The harness shells out and reads a container; macOS is where it is
-          # developed, so it is tested too rather than assumed.
-          - { os: macos-15,     label: macos-arm64 }
+          # developed. macOS leg removed 2026-12-25: repeated zero-step cancellations (no runner) fail workflow conclusion despite continue-on-error; re-add when capacity reliable. Proof: run 51488630932.
     steps:
       - uses: actions/checkout@v4
         continue-on-error: ${{ matrix.label == 'macos-arm64' }}
