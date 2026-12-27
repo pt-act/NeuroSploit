@@ -1161,10 +1161,151 @@ async function cloudEnvOverrides(cloudProvider) {
   return env;
 }
 
-async function validateIntegration(id, cfg) {
+// ---- SEC-013a (H6): integration URL allowlist ------------------------------
+// Scheme/host policy + private-address refusal for the operator-token-bearing
+// validation fetches (gitlab/jira). Pure, node builtins only. The sync seam
+// `isAllowedIntegrationUrl` is the SEC-016 assertion-9 auto-activation seam.
+
+const INTEGRATION_HOST_ENTRIES = {
+  gitlab: ['gitlab.com', '*.gitlab.com'],
+  jira: ['*.atlassian.net'],
+};
+
+function parseIpBytes(ip) {
+  if (typeof ip !== 'string') return null;
+  let s = ip.trim().toLowerCase();
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  if (!s || s.includes('%')) return null;
+  if (s.includes(':')) {
+    if (s.includes('.')) {
+      const i = s.lastIndexOf(':');
+      const v4 = parseIpBytes(s.slice(i + 1));
+      if (!v4 || v4.length !== 4) return null;
+      s = `${s.slice(0, i + 1)}${((v4[0] << 8) | v4[1]).toString(16)}:${((v4[2] << 8) | v4[3]).toString(16)}`;
+    }
+    const double = s.indexOf('::');
+    if (double !== s.lastIndexOf('::')) return null;
+    const side = (part) => {
+      if (part === '') return [];
+      const out = [];
+      for (const g of part.split(':')) {
+        if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+        out.push(parseInt(g, 16));
+      }
+      return out;
+    };
+    const left = side(double === -1 ? s : s.slice(0, double));
+    const right = double === -1 ? [] : side(s.slice(double + 2));
+    if (left === null || right === null) return null;
+    const total = left.length + right.length;
+    if (double === -1 ? total !== 8 : total > 7) return null;
+    const groups = double === -1 ? left : [...left, ...Array(8 - total).fill(0), ...right];
+    return Uint8Array.from(groups.flatMap((g) => [g >> 8, g & 0xff]));
+  }
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return null;
+  const octets = s.split('.');
+  if (octets.some((o) => o.length > 1 && o.startsWith('0'))) return null;
+  const nums = octets.map(Number);
+  if (nums.some((n) => n > 255)) return null;
+  return Uint8Array.from(nums);
+}
+
+function isPrivateV4(o) {
+  return o[0] === 0
+    || o[0] === 10
+    || (o[0] === 100 && o[1] >= 64 && o[1] <= 127)
+    || o[0] === 127
+    || (o[0] === 169 && o[1] === 254)
+    || (o[0] === 172 && o[1] >= 16 && o[1] <= 31)
+    || (o[0] === 192 && o[1] === 168)
+    || o[0] >= 224;
+}
+
+function isPrivateV6(b) {
+  if (b.every((x) => x === 0)) return true;
+  if (b.every((x, i) => (i === 15 ? x === 1 : x === 0))) return true;
+  if ((b[0] & 0xfe) === 0xfc) return true;
+  if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return true;
+  if (b[0] === 0xff) return true;
+  if (b.slice(0, 10).every((x) => x === 0) && b[10] === 0xff && b[11] === 0xff) return isPrivateV4(b.slice(12));
+  return false;
+}
+
+function isPrivateAddress(ip) {
+  const bytes = parseIpBytes(ip);
+  if (!bytes) return true;
+  if (bytes.length === 4) return isPrivateV4(bytes);
+  return isPrivateV6(bytes);
+}
+
+function parseHostEntry(raw) {
+  const m = String(raw || '').trim().toLowerCase().match(/^(\*\.)?([^:]+)(?::(\d{1,5}))?$/);
+  if (!m) return null;
+  let host = m[2];
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host || parseIpBytes(host)) return null;
+  return { host, subOnly: m[1] === '*.', port: m[3] ? Number(m[3]) : null };
+}
+
+function integrationHostEntries(provider) {
+  const scoped = provider
+    ? (INTEGRATION_HOST_ENTRIES[provider] || [])
+    : Object.values(INTEGRATION_HOST_ENTRIES).flat();
+  const operator = String(process.env.NEUROSPLOIT_INTEGRATION_HOSTS || '').split(',');
+  return [...scoped, ...operator];
+}
+
+function hostEntryMatches(host, entry, port) {
+  if (entry.port != null && entry.port !== port) return false;
+  const suffix = `.${entry.host}`;
+  if (entry.subOnly) return host.endsWith(suffix);
+  return host === entry.host || host.endsWith(suffix);
+}
+
+function parseIntegrationUrl(provider, rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return { ok: false, reason: 'an integration URL is required' };
+  let u;
+  try { u = new URL(rawUrl.trim()); } catch { return { ok: false, reason: 'not a parseable absolute URL' }; }
+  if (u.protocol !== 'https:') return { ok: false, reason: 'only https: URLs are accepted' };
+  if (u.username || u.password) return { ok: false, reason: 'userinfo is not allowed in the URL' };
+  let host = u.hostname.toLowerCase();
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  const literal = host.startsWith('[') ? host.slice(1, -1) : host;
+  if (parseIpBytes(literal)) return { ok: false, reason: 'IP-literal hosts are not allowed' };
+  const port = u.port ? Number(u.port) : 443;
+  const entries = integrationHostEntries(provider).map(parseHostEntry).filter(Boolean);
+  if (!entries.some((entry) => hostEntryMatches(host, entry, port))) {
+    return { ok: false, reason: `host ${host} is not in the integration allowlist` };
+  }
+  return { ok: true, hostname: literal };
+}
+
+// Sync + pure: parse and policy only, no resolver, no network. `opts.provider`
+// scopes the allowlist (gitlab|jira); omitted = union of both.
+function isAllowedIntegrationUrl(url, opts = {}) {
+  return parseIntegrationUrl(opts.provider, url).ok;
+}
+
+// Policy plus post-resolve private-address refusal. Resolution failure is a
+// refusal (fail-closed).
+async function integrationUrlAllowed(provider, rawUrl, { resolve } = {}) {
+  const parsed = parseIntegrationUrl(provider, rawUrl);
+  if (!parsed.ok) return { ok: false, reason: parsed.reason };
+  if (typeof resolve === 'function') {
+    let addrs;
+    try { addrs = await resolve(parsed.hostname); } catch { addrs = null; }
+    const list = (Array.isArray(addrs) ? addrs : addrs == null ? [] : [addrs])
+      .map((a) => (typeof a === 'string' ? a : a && a.address));
+    if (!list.length) return { ok: false, reason: `${parsed.hostname} did not resolve — refusing` };
+    if (list.some((a) => isPrivateAddress(a))) return { ok: false, reason: `${parsed.hostname} resolves to a private address` };
+  }
+  return { ok: true };
+}
+
+async function validateIntegration(id, cfg, { resolve: resolveFn, fetchFn } = {}) {
   const https = require('https');
   const http = require('http');
-  const fetch = (url, opts = {}) => new Promise((resolve, reject) => {
+  const fetch = fetchFn || ((url, opts = {}) => new Promise((resolve, reject) => {
     const mod = url.startsWith('https') ? https : http;
     const req = mod.request(url, { method: 'GET', timeout: 8000, ...opts }, (res) => {
       let body = '';
@@ -1174,7 +1315,9 @@ async function validateIntegration(id, cfg) {
     req.on('error', e => reject(e));
     req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
     req.end(opts.body || undefined);
-  });
+  }));
+  const resolveHost = resolveFn || ((host) => require('dns').promises.lookup(host, { all: true })
+    .then((addrs) => addrs.map((a) => a.address)));
   try {
     if (id === 'github') {
       const token = cfg.token || cfg.pat || '';
@@ -1188,6 +1331,8 @@ async function validateIntegration(id, cfg) {
       const token = cfg.token || cfg.pat || '';
       const url = cfg.url || 'https://gitlab.com';
       if (!token) return { ok: false, message: 'Token is required' };
+      const gate = await integrationUrlAllowed('gitlab', url, { resolve: resolveHost });
+      if (!gate.ok) return { ok: false, code: 'url-not-allowed', message: `GitLab URL not allowed: ${gate.reason}` };
       const r = await fetch(`${url.replace(/\/$/, '')}/api/v4/user`, { headers: { 'PRIVATE-TOKEN': token, Accept: 'application/json' } });
       if (r.status === 200) { const u = JSON.parse(r.body); return { ok: true, message: `Authenticated as ${u.username}` }; }
       if (r.status === 401) return { ok: false, message: 'Invalid token — 401 Unauthorized' };
@@ -1198,7 +1343,9 @@ async function validateIntegration(id, cfg) {
       const email = cfg.email || '';
       const token = cfg.token || cfg.apitoken || '';
       if (!domain || !email || !token) return { ok: false, message: 'Domain, email and API token are required' };
-      const base = domain.startsWith('http') ? domain.replace(/\/$/, '') : `https://${domain}`;
+      const base = domain.startsWith('http://') || domain.startsWith('https://') ? domain.replace(/\/$/, '') : `https://${domain}`;
+      const gate = await integrationUrlAllowed('jira', base, { resolve: resolveHost });
+      if (!gate.ok) return { ok: false, code: 'url-not-allowed', message: `Jira URL not allowed: ${gate.reason}` };
       const auth = Buffer.from(`${email}:${token}`).toString('base64');
       const r = await fetch(`${base}/rest/api/3/myself`, { headers: { Authorization: `Basic ${auth}`, Accept: 'application/json' } });
       if (r.status === 200) { const u = JSON.parse(r.body); return { ok: true, message: `Authenticated as ${u.displayName || u.emailAddress}` }; }
@@ -6215,6 +6362,9 @@ async function handleRequest(req, res, webAuth) {
         const stored = integs.find(i => i.id === id) || {};
         const restored = restoreSentinels(body, stored);
         const validation = await validateIntegration(id, restored.config || {});
+        if (validation && validation.code === 'url-not-allowed') {
+          return sendJson(res, 400, { error: 'integration URL not allowed' });
+        }
         const entry = { id, ...restored, validation };
         const idx = integs.findIndex(i => i.id === id);
         if (idx >= 0) integs[idx] = { ...integs[idx], ...entry };
@@ -6573,4 +6723,7 @@ module.exports = {
   // SEC-003 stdin gate seam for direct unit tests (A-STDIN-9).
   gateStdin, classifyStdinLine,
   confinePath, __resetConfineRoots, tempMaterialDir, cleanupJobTemp,
+  // SEC-013a integration URL allowlist (H6). isAllowedIntegrationUrl is the
+  // SEC-016 A9 auto-activation seam; validateIntegration takes {resolve, fetchFn}.
+  isAllowedIntegrationUrl, integrationUrlAllowed, isPrivateAddress, validateIntegration,
 };
