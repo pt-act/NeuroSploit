@@ -26,7 +26,7 @@
 //!   someone holding the key; it does not encrypt anything. Never put
 //!   credentials in a token — its payload is readable by anyone holding it.
 
-use crate::policy::{ActionKind, Environment};
+use crate::policy::{ActionKind, Environment, Risk, RiskDecision};
 use crate::scope::{Pattern, ScopePolicy};
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -190,7 +190,36 @@ impl Capability {
 
     /// Is this action kind within the grant?
     pub fn permits(&self, action: ActionKind) -> bool {
-        rank(action) <= rank(self.max_action)
+        action_permitted(self.max_action, action)
+    }
+
+    /// The two ceilings as one decision: the rank ceiling binds first, then
+    /// the risk ceiling. Both refusals name the ceiling and the grant id. The
+    /// carried risk is the caller's computed effective number — only the total
+    /// crosses this seam, so the terms are the neutral base.
+    pub fn permits_risk(&self, action: ActionKind, effective_risk: f64) -> RiskDecision {
+        let risk = Risk {
+            action_risk: 0.0,
+            asset_criticality: 0.0,
+            protocol_risk: 0.0,
+            privilege_level: 0.0,
+            blast_radius: 0.0,
+            environment_multiplier: 1.0,
+            effective: effective_risk,
+        };
+        if rank(action) > rank(self.max_action) {
+            return RiskDecision::Deny(
+                risk,
+                format!("action `{}` exceeds the grant ceiling `{}` ({})", action.as_str(), self.max_action.as_str(), self.id),
+            );
+        }
+        if effective_risk > self.max_risk {
+            return RiskDecision::Deny(
+                risk,
+                format!("effective_risk {:.2} exceeds the grant ceiling {:.2} ({})", effective_risk, self.max_risk, self.id),
+            );
+        }
+        RiskDecision::Allow(risk)
     }
 
     pub fn summary(&self) -> String {
@@ -212,6 +241,13 @@ impl Capability {
             }
         )
     }
+}
+
+/// The rank ceiling alone: does `max` cover `action`? Shared by
+/// [`Capability::permits`] and the toolbox dispatch gate, so the ceiling
+/// comparison exists exactly once.
+pub fn action_permitted(max: ActionKind, action: ActionKind) -> bool {
+    rank(action) <= rank(max)
 }
 
 fn rank(a: ActionKind) -> u8 {
@@ -357,6 +393,60 @@ mod tests {
         assert!(c.permits(ActionKind::ProbeExploit));
         assert!(!c.permits(ActionKind::Write));
         assert!(!c.permits(ActionKind::Disruptive));
+    }
+
+    #[test]
+    fn the_ceilings_refuse_by_name_rank_first_then_risk() {
+        let c = cap(); // probe-only grant: ProbeExploit / risk ≤ 3.5
+        // The rank ceiling binds first and names both the action and the grant.
+        let d = c.permits_risk(ActionKind::Write, 1.0);
+        assert!(!d.allowed());
+        assert_eq!(d.reason(), "action `write` exceeds the grant ceiling `probe-exploit` (cap-001)");
+        // The risk ceiling names the numbers and the grant.
+        let d = c.permits_risk(ActionKind::ProbeExploit, 4.2);
+        assert!(!d.allowed());
+        assert_eq!(d.reason(), "effective_risk 4.20 exceeds the grant ceiling 3.50 (cap-001)");
+        // A case failing both: the rank refusal is the one that fires.
+        let d = c.permits_risk(ActionKind::Disruptive, 9.9);
+        assert!(!d.allowed());
+        assert!(d.reason().starts_with("action `disruptive` exceeds"), "{}", d.reason());
+        // Inside both ceilings the decision carries the computed number.
+        let d = c.permits_risk(ActionKind::ProbeExploit, 3.5);
+        assert!(d.allowed());
+        assert_eq!(d.risk().effective, 3.5);
+    }
+
+    #[test]
+    fn fp1_a_probe_only_grant_allows_an_exploit_class_action_under_both_ceilings() {
+        // FP-1: a probe-exploit grant + Exploit-class action + risk under both
+        // ceilings is an allow — the ceilings are a ceiling, not a ban.
+        let d = cap().permits_risk(ActionKind::ProbeExploit, 2.0);
+        assert!(d.allowed(), "the grant permits exactly this: {}", d.reason());
+        assert!(!d.needs_human());
+    }
+
+    #[test]
+    fn tn1_removing_the_rank_check_reddens_the_capability_matrix() {
+        // The live coupling: this is the exact case the mutation opens up —
+        // "probe-only grant + Write now allowed" — and it must be denied today.
+        let d = cap().permits_risk(ActionKind::Write, 1.0);
+        assert!(!d.allowed(), "TN-1 must redden: Write now falls through to Allow under a probe-only grant");
+        assert!(d.reason().contains("cap-001"), "the refusal must name the grant: {}", d.reason());
+        // Neighbors of the same decision: the allow rows stay allow rows.
+        assert!(cap().permits_risk(ActionKind::Read, 1.0).allowed());
+        assert!(cap().permits_risk(ActionKind::ProbeExploit, 3.5).allowed());
+        // The mutation is one line, and only one line: a fixture copy of the
+        // source loses the rank check (the criterion) and keeps the risk gate
+        // (its neighbor) — CONTROL-grep first, so the mutation is exactly this.
+        // Both markers are assembled at runtime: a literal here would itself
+        // match the grep and turn the control into a count of two.
+        let marker = format!("rank(action) > rank({})", "self.max_action");
+        let neighbor = format!("effective_risk > {}.{}", "self", "max_risk");
+        let src = include_str!("capability.rs");
+        assert_eq!(src.split(&marker).count() - 1, 1, "CONTROL-grep: the rank check must appear exactly once");
+        let mutated = src.replace(&marker, "false");
+        assert_eq!(mutated.split(&marker).count() - 1, 0, "the mutation must remove the rank check");
+        assert_eq!(mutated.split(&neighbor).count() - 1, 1, "the risk gate must survive untouched");
     }
 
     #[test]

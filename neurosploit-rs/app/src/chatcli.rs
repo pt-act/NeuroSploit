@@ -607,6 +607,7 @@ async fn run_with_tools(
         audit_dir: Some(dir.to_path_buf()),
         scope: Some(scope),
         constraints: ConstraintSet::new(),
+        ..Default::default()
     };
     let cfg = AgenticConfig {
         max_rounds: 6,
@@ -867,6 +868,7 @@ async fn execute_worker(
                 audit_dir: Some(workdir.clone()),
                 scope: Some(scope),
                 constraints: ConstraintSet::new(),
+                ..Default::default()
             };
             let cfg = AgenticConfig {
                 max_rounds: 5,

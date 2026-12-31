@@ -23,7 +23,7 @@
 
 use crate::types::Finding;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Named secrets read from a run's vault. Lookup is by account name, header
 /// label (`authorization`, `cookie`), and any explicit `secrets.json` keys.
@@ -34,6 +34,13 @@ pub struct SecretStore {
 
 impl SecretStore {
     pub fn load(run_dir: &Path) -> Self {
+        Self::load_with(run_dir, &[])
+    }
+
+    /// As [`SecretStore::load`], plus extra vault files — the project vault a
+    /// run consolidates to. Extra files are absorbed in order, so a later file
+    /// wins on a name clash; `run_dir`'s own files are read first.
+    pub fn load_with(run_dir: &Path, extra: &[PathBuf]) -> Self {
         let mut map = BTreeMap::new();
         for name in ["secrets.json", "vault.json"] {
             if let Ok(text) = std::fs::read_to_string(run_dir.join(name)) {
@@ -43,10 +50,14 @@ impl SecretStore {
             }
         }
         if let Ok(text) = std::fs::read_to_string(run_dir.join("vault.jsonl")) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    absorb(&mut map, &v);
-                }
+            absorb_jsonl(&mut map, &text);
+        }
+        for path in extra {
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                absorb(&mut map, &v);
+            } else {
+                absorb_jsonl(&mut map, &text);
             }
         }
         SecretStore { map }
@@ -99,6 +110,14 @@ fn absorb(map: &mut BTreeMap<String, String>, v: &serde_json::Value) {
     }
 }
 
+fn absorb_jsonl(map: &mut BTreeMap<String, String>, text: &str) {
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            absorb(map, &v);
+        }
+    }
+}
+
 /// Replace `{{REVEALSECRET:key}}`, `[[REVEALSECRET:key]]` and
 /// `REVEALSECRET(key)` with the vault value. When `reveal` is false (or the
 /// key is unknown) a masked placeholder is left, so the token itself never
@@ -133,6 +152,39 @@ pub fn expand(text: &str, store: &SecretStore, reveal: bool) -> String {
             Some(v) if reveal => out.push_str(v),
             Some(_) => out.push_str(&format!("•••••• (REVEALSECRET:{key})")),
             None => out.push_str(&format!("{{{{REVEALSECRET:{key}}}}}")),
+        }
+        i = start + rel_end + close.len();
+    }
+    out
+}
+
+/// The names of every REVEALSECRET token still present in a rendered document —
+/// the slots with no value behind them. [`expand`] leaves exactly these in
+/// place, so scanning the output is the whole check.
+pub fn unresolved(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let (close, prefix_len) = if text[i..].starts_with("{{REVEALSECRET:") {
+            ("}}", 15)
+        } else if text[i..].starts_with("[[REVEALSECRET:") {
+            ("]]", 15)
+        } else if text[i..].starts_with("REVEALSECRET(") {
+            (")", 13)
+        } else {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            i += ch.len_utf8();
+            continue;
+        };
+        let start = i + prefix_len;
+        let Some(rel_end) = text[start..].find(close) else {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            i += ch.len_utf8();
+            continue;
+        };
+        let key = text[start..start + rel_end].trim().to_string();
+        if !key.is_empty() && !out.contains(&key) {
+            out.push(key);
         }
         i = start + rel_end + close.len();
     }
@@ -319,5 +371,73 @@ mod tests {
         let mut map = BTreeMap::new();
         absorb(&mut map, &serde_json::json!({"account":"u1","secret":"p1"}));
         assert_eq!(map.get("u1").map(String::as_str), Some("p1"));
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ns-sec024-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp fixture dir");
+        d
+    }
+
+    #[test]
+    fn c6_load_with_folds_the_project_vault_into_the_store() {
+        let run_dir = tmp("c6-run");
+        let vault = tmp("c6-vault");
+        // Run-dir files first, the project-vault candidates after — one store
+        // for the two places a CLI-layout run writes secrets.
+        std::fs::write(run_dir.join("secrets.json"), r#"{"db":"run-value"}"#).unwrap();
+        std::fs::write(vault.join("r1.json"), r#"{"account":"alice","secret":"s3cret"}"#).unwrap();
+        std::fs::write(vault.join("r1.jsonl"), r#"{"account":"bob","secret":"hunter2"}"#).unwrap();
+        let store = SecretStore::load_with(&run_dir, &[vault.join("r1.json"), vault.join("r1.jsonl")]);
+        assert_eq!(store.get("db"), Some("run-value"), "run-dir secrets stay");
+        assert_eq!(store.get("alice"), Some("s3cret"), "the consolidated project vault is read");
+        assert_eq!(store.get("bob"), Some("hunter2"), "and the appended jsonl too");
+        // unresolved() names exactly the slots with no value behind them.
+        let md = "{{REVEALSECRET:alice}} and {{REVEALSECRET:carol}}";
+        assert_eq!(unresolved(&expand(md, &store, true)), vec!["carol".to_string()]);
+        assert!(unresolved(&expand("{{REVEALSECRET:alice}}", &store, true)).is_empty());
+    }
+
+    #[test]
+    fn tn4_dropping_the_extra_paths_leaves_the_project_vault_unresolved() {
+        let run_dir = tmp("tn4-run");
+        let vault = tmp("tn4-vault");
+        std::fs::write(run_dir.join("secrets.json"), r#"{"db":"run-value"}"#).unwrap();
+        std::fs::write(vault.join("r1.json"), r#"{"account":"alice","secret":"s3cret"}"#).unwrap();
+        // The degraded composition — the mutation drops the extra paths from
+        // the load call — and the named red state it opens: the project-vault
+        // token stays unresolved, while the run-dir token (the neighbor)
+        // resolves exactly as it did before.
+        let degraded = SecretStore::load_with(&run_dir, &[]);
+        let rendered = expand("{{REVEALSECRET:db}} {{REVEALSECRET:alice}}", &degraded, true);
+        assert_eq!(unresolved(&rendered), vec!["alice".to_string()], "the mutant state: the project-vault token stays unresolved");
+        assert!(!rendered.contains("{{REVEALSECRET:db}}"), "the neighbor: the run-dir token still resolves");
+        // The production call resolves both — TN-4 reddens here when the
+        // extras are dropped from it.
+        let store = SecretStore::load_with(&run_dir, &[vault.join("r1.json")]);
+        let rendered = expand("{{REVEALSECRET:db}} {{REVEALSECRET:alice}}", &store, true);
+        assert!(unresolved(&rendered).is_empty(), "TN-4 must redden: {}", unresolved(&rendered).join(", "));
+        // Source-text control: the load call in handle_repro carries the
+        // extras; the mutation is dropping them. Markers are assembled at
+        // runtime — a literal here would itself match the grep.
+        let marker = format!("SecretStore::load_with(&dir, &{})", "extra");
+        let neighbor = format!("harness::repro::unresolved(&{})", "md");
+        let src = include_str!("../../../app/src/main.rs");
+        assert_eq!(src.split(&marker).count() - 1, 1, "CONTROL-grep: the load call with extras must appear exactly once");
+        let mutated = src.replace(&marker, "SecretStore::load(&dir)");
+        assert_eq!(mutated.split(&marker).count() - 1, 0, "the mutation must drop the extra paths");
+        assert_eq!(mutated.split(&neighbor).count() - 1, 1, "the unresolved warning must survive untouched");
+    }
+
+    #[test]
+    fn fp4_vault_only_in_the_run_dir_resolves_as_today() {
+        // Today's REPL layout: everything lives in the run dir, no project
+        // vault exists, and repro resolves it exactly as it did before.
+        let run_dir = tmp("fp4-run");
+        std::fs::write(run_dir.join("vault.jsonl"), r#"{"account":"alice","secret":"s3cret"}"#).unwrap();
+        let store = SecretStore::load(&run_dir);
+        assert_eq!(store.get("alice"), Some("s3cret"));
+        assert!(unresolved(&expand("{{REVEALSECRET:alice}}", &store, true)).is_empty());
     }
 }

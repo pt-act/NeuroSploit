@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::catalog::{find, ToolSpec};
 use crate::constraints::ConstraintSet;
+use crate::policy::ActionKind;
 use crate::sandbox::{Sandbox, SandboxConfig};
 use crate::scope::ScopePolicy;
 
@@ -33,6 +34,13 @@ pub struct ToolRunConfig {
     /// Engagement scope. `None` means the operator invoked the tool directly.
     pub scope: Option<ScopePolicy>,
     pub constraints: ConstraintSet,
+    /// The verified grant's action ceiling. `None` means no grant in force —
+    /// local configuration, which the dispatch gate must leave untouched.
+    pub max_action: Option<ActionKind>,
+    /// The verified grant's risk ceiling, carried with the grant's other half.
+    pub max_risk: Option<f64>,
+    /// Grant id, named in every gate refusal and its audit record.
+    pub grant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,14 +70,6 @@ pub struct ToolCheck {
     pub install_hint: String,
     pub intrusive: bool,
     pub requires_root: bool,
-}
-
-pub fn install_hint(spec: &ToolSpec) -> String {
-    if let Some((kind, pkg)) = spec.install.iter().next() {
-        format!("neurosploit tools install {}  ({kind}: {pkg})", spec.id)
-    } else {
-        format!("install `{}` manually and put it on PATH", spec.binary)
-    }
 }
 
 fn sandbox_for(cfg: &ToolRunConfig) -> Result<Option<Sandbox>, String> {
@@ -377,9 +377,8 @@ fn scope_allows(scope: Option<&ScopePolicy>, target: &str) -> Result<(), String>
     Ok(())
 }
 
-fn audit(cfg: &ToolRunConfig, run: &ToolRun) {
-    let dir = cfg
-        .audit_dir
+fn audit_dir(cfg: &ToolRunConfig) -> PathBuf {
+    cfg.audit_dir
         .clone()
         .or_else(|| std::env::var_os("NEUROSPLOIT_TOOLBOX_DIR").map(PathBuf::from))
         .unwrap_or_else(|| {
@@ -387,7 +386,11 @@ fn audit(cfg: &ToolRunConfig, run: &ToolRun) {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(".neurosploit")
                 .join("toolbox")
-        });
+        })
+}
+
+fn audit(cfg: &ToolRunConfig, run: &ToolRun) {
+    let dir = audit_dir(cfg);
     let _ = std::fs::create_dir_all(&dir);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -410,6 +413,64 @@ fn audit(cfg: &ToolRunConfig, run: &ToolRun) {
     }
 }
 
+/// A gate refusal never executed, so it is recorded as its own line: the tool,
+/// the reason and the grant that refused it, before any binary is touched.
+fn audit_refusal(cfg: &ToolRunConfig, tool: &str, target: &str, reason: &str) {
+    let dir = audit_dir(cfg);
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let rec = json!({
+        "ts": ts,
+        "tool": tool,
+        "command": "",
+        "target": target,
+        "code": null,
+        "refused": reason,
+        "grant": cfg.grant_id,
+    });
+    let path = dir.join("toolbox-audit.jsonl");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(Path::new(&path)) {
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
+/// The grant ceiling at dispatch, before anything is executed. The two
+/// action-shaped catalog flags map, once and only once: `intrusive` ⇒
+/// probe-exploit, `requires_root` ⇒ write. A free shell is both shapes — an
+/// unconstrained command can send payloads and write state — so it needs the
+/// write ceiling outright. `None` ceilings mean no grant in force, which this
+/// gate must leave exactly as it found it.
+fn grant_gate(cfg: &ToolRunConfig, tool: &str, target: &str, intrusive: bool, requires_root: bool) -> Result<(), String> {
+    let mut needed: Vec<ActionKind> = Vec::new();
+    if intrusive {
+        needed.push(ActionKind::ProbeExploit);
+    }
+    if requires_root {
+        needed.push(ActionKind::Write);
+    }
+    for action in needed {
+        let permitted = cfg
+            .max_action
+            .map(|max| crate::capability::action_permitted(max, action))
+            .unwrap_or(true);
+        if permitted {
+            continue;
+        }
+        let reason = format!(
+            "tool `{tool}` needs action `{}` — exceeds the grant ceiling `{}` ({})",
+            action.as_str(),
+            cfg.max_action.map(|m| m.as_str()).unwrap_or("none"),
+            cfg.grant_id.as_deref().unwrap_or("unidentified grant"),
+        );
+        audit_refusal(cfg, tool, target, &reason);
+        return Err(reason);
+    }
+    Ok(())
+}
+
 /// Serializes provisioning across concurrent workers.
 ///
 /// Every worker shares one container, and apt/dpkg are not re-entrant: a
@@ -419,6 +480,14 @@ fn audit(cfg: &ToolRunConfig, run: &ToolRun) {
 fn install_gate() -> &'static tokio::sync::Mutex<()> {
     static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+pub fn install_hint(spec: &ToolSpec) -> String {
+    if let Some((kind, pkg)) = spec.install.iter().next() {
+        format!("neurosploit tools install {}  ({kind}: {pkg})", spec.id)
+    } else {
+        format!("install `{}` manually and put it on PATH", spec.binary)
+    }
 }
 
 /// Detect a tool and (when allowed) provision it. Returns whether it is now
@@ -683,6 +752,7 @@ pub async fn run(
 ) -> Result<ToolRun, String> {
     let spec = find(tool_id).ok_or_else(|| unknown_tool(tool_id))?;
     scope_allows(cfg.scope.as_ref(), target)?;
+    grant_gate(cfg, &spec.id, target, spec.intrusive, spec.requires_root)?;
     // The target is the operator's choice; the arguments are the model's. Both
     // are checked, because only one of them was ever authorized by a human.
     if let Some(a) = args.map(str::trim).filter(|a| !a.is_empty()) {
@@ -766,6 +836,7 @@ pub async fn run_command(command: &str, cfg: &ToolRunConfig) -> Result<ToolRun, 
     if command.is_empty() {
         return Err("empty command".into());
     }
+    grant_gate(cfg, "sh", "", true, true)?;
     scope_allows_args(cfg.scope.as_ref(), command)?;
     if let Some(c) = cfg.constraints.check_command(command) {
         return Err(format!("operator constraint blocked this command: {}", c.text));
@@ -1275,5 +1346,127 @@ mod duplicated_binary_tests {
         // Only a LEADING duplicate is dropped; "curl" as a value stays.
         let cmd = preview_command("httpx", Some("-u https://example.test/curl"), "example.test").unwrap();
         assert_eq!(cmd, "httpx -u https://example.test/curl");
+    }
+}
+
+/// SEC-024: the grant ceiling at dispatch. The toolbox is where a probe-only
+/// grant meets the concrete destructive actions — the root/intrusive tools
+/// F-09 names — and the gate must refuse them before anything is executed.
+#[cfg(test)]
+mod sec024_grant_gate_tests {
+    use super::*;
+    use crate::policy::ActionKind;
+
+    fn tmp_audit(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ns-sec024-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// The probe-only grant fixture: the probe/exploit ceiling — no write, no
+    /// disruptive — the same shape as capability.rs's `cap()`.
+    fn probe_grant(dir: PathBuf) -> ToolRunConfig {
+        ToolRunConfig {
+            scope: Some(ScopePolicy::for_target("https://app.example.com")),
+            sandbox: Some(String::new()),
+            max_action: Some(ActionKind::ProbeExploit),
+            max_risk: Some(3.5),
+            grant_id: Some("cap-024".into()),
+            audit_dir: Some(dir),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_intrusive_tool_under_a_probe_only_grant_is_refused_before_exec() {
+        let dir = tmp_audit("c4");
+        let cfg = probe_grant(dir.clone());
+        // masscan is intrusive + requires_root in the catalog — the root/
+        // intrusive class that is the concrete destructive action here.
+        let err = run("masscan", None, "app.example.com", &cfg)
+            .await
+            .expect_err("a probe-only grant must refuse a root/intrusive tool");
+        assert!(err.contains("write"), "the refusal must name the action it needs: {err}");
+        assert!(err.contains("probe-exploit"), "and the ceiling: {err}");
+        assert!(err.contains("cap-024"), "and the grant: {err}");
+        // Refused before exec: the audit record is a refusal with no command,
+        // naming the grant that refused it.
+        let rec = std::fs::read_to_string(dir.join("toolbox-audit.jsonl")).expect("the refusal must be recorded");
+        let v: serde_json::Value = serde_json::from_str(rec.trim()).expect("one json line");
+        assert!(v["refused"].as_str().unwrap_or_default().contains("cap-024"), "{rec}");
+        assert_eq!(v["command"].as_str(), Some(""), "nothing ran: {rec}");
+        assert_eq!(v["grant"].as_str(), Some("cap-024"), "the audit record must name the grant: {rec}");
+    }
+
+    #[test]
+    fn the_gate_matrix_maps_the_two_catalog_flags_to_the_two_ceilings() {
+        // One row per ceiling, labeled by the action kind — the mapping stated
+        // once in the gate: intrusive ⇒ probe-exploit, requires_root ⇒ write.
+        let row = |max: ActionKind| ToolRunConfig {
+            max_action: Some(max),
+            max_risk: Some(3.5),
+            grant_id: Some(format!("cap-{}", max.as_str())),
+            audit_dir: Some(tmp_audit(&format!("matrix-{}", max.as_str()))),
+            ..Default::default()
+        };
+        // Below probe-exploit: both shapes are refused, each naming what it needs.
+        let e = row(ActionKind::Enumerate);
+        let err = grant_gate(&e, "sqlmap", "t", true, false).expect_err("intrusive needs probe-exploit");
+        assert!(err.contains("probe-exploit") && err.contains("cap-enumerate"), "{err}");
+        let err = grant_gate(&e, "mitm6", "t", false, true).expect_err("root needs write");
+        assert!(err.contains("write") && err.contains("cap-enumerate"), "{err}");
+        // A tool with both flags is refused on the shape that binds first.
+        let err = grant_gate(&e, "masscan", "t", true, true).expect_err("both shapes exceed");
+        assert!(err.contains("probe-exploit") && err.contains("cap-enumerate"), "{err}");
+        // At probe-exploit: the intrusive shape passes, root does not.
+        let p = row(ActionKind::ProbeExploit);
+        assert!(grant_gate(&p, "sqlmap", "t", true, false).is_ok(), "probe-exploit covers the intrusive shape");
+        let err = grant_gate(&p, "masscan", "t", true, true).expect_err("root/intrusive needs write");
+        assert!(err.contains("write") && err.contains("cap-probe-exploit"), "{err}");
+        // At write: both shapes pass.
+        let w = row(ActionKind::Write);
+        assert!(grant_gate(&w, "sqlmap", "t", true, false).is_ok());
+        assert!(grant_gate(&w, "masscan", "t", true, true).is_ok());
+        // No grant at all: everything passes — local configuration untouched.
+        let none = ToolRunConfig { audit_dir: Some(tmp_audit("matrix-none")), ..Default::default() };
+        for (i, r) in [(true, false), (false, true), (true, true), (false, false)] {
+            assert!(grant_gate(&none, "tool", "t", i, r).is_ok(), "no grant: intrusive={i} root={r} must pass");
+        }
+    }
+
+    #[tokio::test]
+    async fn tn5_removing_the_gate_reddens_the_intrusive_tool_test() {
+        // The live coupling: the exact case the mutation opens — a root/
+        // intrusive tool now runs under a probe-only grant — and it must be
+        // refused today.
+        let cfg = probe_grant(tmp_audit("tn5"));
+        let err = run("masscan", None, "app.example.com", &cfg)
+            .await
+            .expect_err("TN-5 must redden: the gate is gone and masscan runs under a probe-only grant");
+        assert!(err.contains("cap-024"), "the refusal must name the grant: {err}");
+        // Source-text control: the gate call in run() is one line; the shell
+        // gate in run_command is its neighbor and must survive the mutation.
+        // Markers are assembled at runtime — a literal here would itself match.
+        let marker = format!("grant_gate(cfg, &spec.id, target, spec.intrusive, spec.requires_root){}", "?;");
+        let neighbor = format!("grant_gate(cfg, \"sh\", \"\", true, true){}", "?;");
+        let src = include_str!("runner.rs");
+        assert_eq!(src.split(&marker).count() - 1, 1, "CONTROL-grep: the dispatch gate must be called exactly once in run()");
+        let mutated = src.replace(&marker, "");
+        assert_eq!(mutated.split(&marker).count() - 1, 0, "the mutation must remove the gate call");
+        assert_eq!(mutated.split(&neighbor).count() - 1, 1, "the shell gate must survive untouched");
+    }
+
+    #[tokio::test]
+    async fn fp5_a_non_intrusive_tool_under_a_probe_grant_still_runs() {
+        let cfg = probe_grant(tmp_audit("fp5"));
+        // curl is neither intrusive nor root — the gate must let it pass. The
+        // grant is a ceiling, not a ban.
+        assert!(grant_gate(&cfg, "curl", "app.example.com", false, false).is_ok(), "a non-intrusive tool must not be caught by the ceiling");
+        // The free shell is both action shapes and needs the write ceiling:
+        // under a probe-only grant it is refused — before any sandbox or exec.
+        let err = run_command("id", &probe_grant(tmp_audit("fp5-sh")))
+            .await
+            .expect_err("the shell needs the write ceiling");
+        assert!(err.contains("write") && err.contains("cap-024"), "{err}");
     }
 }

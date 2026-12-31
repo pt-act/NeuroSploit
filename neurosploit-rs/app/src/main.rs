@@ -2667,6 +2667,10 @@ fn apply_authorization(
             if !dropped.is_empty() {
                 println!("  \x1b[33m⚠ outside the grant, removed from scope:\x1b[0m {}", dropped.join(", "));
             }
+            let clamped = cfg.policy.clamp_to_grant(&cap);
+            if !clamped.is_empty() {
+                println!("  \x1b[33m⚠ policy clamped to the grant:\x1b[0m {}", clamped.join(", "));
+            }
         }
         Ok(None) => {}
         Err(e) => anyhow::bail!("{e}"),
@@ -3258,12 +3262,21 @@ async fn handle_improve(
 fn handle_repro(base: &std::path::Path, run: &str, only: Option<&str>, reveal: bool) -> anyhow::Result<()> {
     let dir = resolve_run(base, run)?;
     let findings = load_findings(&dir)?;
-    let store = harness::repro::SecretStore::load(&dir);
+    // The vault a run writes must be the vault repro reads: the project store
+    // holds each run's consolidated secrets under its run id.
+    let stem = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let vault_dir = base.join(".neurosploit").join("vault");
+    let extra = vec![vault_dir.join(format!("{stem}.json")), vault_dir.join(format!("{stem}.jsonl"))];
+    let store = harness::repro::SecretStore::load_with(&dir, &extra);
     let md = harness::repro::markdown(&dir, &findings, &store, reveal, only);
     let out = dir.join("reproduction.md");
     std::fs::write(&out, &md)?;
     print!("{md}");
     println!("\n  \x1b[2mwritten → {}\x1b[0m", out.display());
+    let missing = harness::repro::unresolved(&md);
+    if !missing.is_empty() {
+        eprintln!("  \x1b[33m⚠ unresolved REVEALSECRET slot(s): {}\x1b[0m", missing.join(", "));
+    }
     if store.is_empty() {
         eprintln!("  \x1b[33m⚠ no vault entries found — REVEALSECRET tokens stay unresolved\x1b[0m");
     } else if !reveal {

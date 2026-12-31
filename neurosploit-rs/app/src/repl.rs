@@ -1685,8 +1685,12 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
                                     println!("  \x1b[33m⚠ outside the grant, removed from scope:\x1b[0m {}", dropped.join(", "));
                                 }
                                 s.policy = effective;
+                                let clamped = s.engagement.clamp_to_grant(&c);
                                 s.capability = Some(token);
                                 println!("  \x1b[32m🔏 verified\x1b[0m — {}", c.summary());
+                                if !clamped.is_empty() {
+                                    println!("  \x1b[33m⚠ policy clamped to the grant:\x1b[0m {}", clamped.join(", "));
+                                }
                                 println!("  scope now: {}", s.policy.summary());
                             }
                             Err(e) => println!("  \x1b[31m⛔ {e}\x1b[0m — token not stored"),
@@ -2398,11 +2402,12 @@ fn merge_findings(prior: Vec<Finding>, mut fresh: Vec<Finding>) -> Vec<Finding> 
 /// boundary that is not real, and a tool that misreports its own limits is
 /// worse than one with none.
 fn reapply_grant(s: &mut Session) -> Vec<String> {
-    let Some(token) = s.capability.clone() else { return Vec::new() };
+    let Some(token) = s.capability.clone() else { return Vec::new(); };
     let Some(key) = harness::capability::key_from_env() else { return Vec::new() };
     let Ok(cap) = harness::capability::Capability::verify(&token, &key) else { return Vec::new() };
-    let (effective, dropped) = cap.constrain(&s.policy);
+    let (effective, mut dropped) = cap.constrain(&s.policy);
     s.policy = effective;
+    dropped.extend(s.engagement.clamp_to_grant(&cap));
     dropped
 }
 

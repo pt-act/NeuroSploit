@@ -245,3 +245,62 @@ test('A-ASSET-6 regression: syntax checks pass and no new dependencies', () => {
   assert.deepEqual(pkg.dependencies || {}, {}, 'no new dependencies');
   assert.deepEqual(pkg.devDependencies || {}, {}, 'no new devDependencies');
 });
+
+// CONTROL-grep mutation (integrations.test.js TN-1..6 pattern): the marker must
+// occur exactly once in the fixture copy before it is replaced. Tracked files
+// are never written — the fixture copies server.js first.
+function mutate(source, marker, replacement, label) {
+  assert.equal(source.split(marker).length - 1, 1, `${label}: CONTROL-grep must find exactly one marker occurrence`);
+  return source.replace(marker, replacement);
+}
+
+// SEC-024 (F-06) TN-7: delete the SEC-002 realpath guard (server.js:4481–4483)
+// in the fixture copy — the symlink-out 403 probe must redden while the
+// symlink-in probe stays green. The mutation swaps the realpath resolution for
+// a pass-through binding so the copy keeps serving; everything else is
+// untouched, which is what makes the two probe outcomes attributable to the
+// guard alone.
+test('SEC-024 TN-7 control: deleting the realpath guard reddens the symlink-out 403 probe while the symlink-in probe stays green', async (t) => {
+  const app = fixture(t);
+  const realpathGuard = 'const realFull = await fsp.realpath(full);\n    const realDir = await fsp.realpath(dir);\n    if (realFull !== realDir && !realFull.startsWith(realDir + path.sep)) { res.writeHead(403); res.end(); return; }';
+  fs.writeFileSync(app.serverFile, mutate(fs.readFileSync(app.serverFile, 'utf8'), realpathGuard, 'const realFull = full;', 'SEC-024 TN-7'));
+  await app.start();
+  const auth = await login(app, app.accounts.admin);
+  const runDir = path.join(app.root, 'runs', 'ns-sec024');
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, 'evidence.txt'), 'inside-run');
+  const secret = path.join(app.root, 'outside-secret.txt');
+  fs.writeFileSync(secret, 'outside');
+  fs.symlinkSync(secret, path.join(runDir, 'leak.txt'));
+  fs.symlinkSync('evidence.txt', path.join(runDir, 'inside-link.txt'));
+
+  const leak = await getAsset(app, auth, 'ns-sec024', 'leak.txt');
+  assert.notEqual(leak.status, 403, 'SEC-024 TN-7 must redden: the symlink out of the run dir is no longer refused');
+  assert.equal(leak.status, 200, 'the red state: the escape serves');
+  assert.equal(await leak.text(), 'outside', 'the outside file leaks through the planted symlink');
+  const inside = await getAsset(app, auth, 'ns-sec024', 'inside-link.txt');
+  assert.equal(inside.status, 200, 'neighbor: the symlink inside the run dir keeps working');
+  assert.equal(await inside.text(), 'inside-run');
+  assert.equal((await getAsset(app, auth, 'ns-sec024', '..%2F..%2Foutside-secret.txt')).status, 403, 'neighbor: the lexical traversal check still refuses');
+});
+
+// SEC-024 (F-06) FP-7: the same probes through the production guard — the
+// symlink-in probe (assets.test.js:179) is named and still green: the realpath
+// containment is not a ban on in-tree symlinks.
+test('SEC-024 FP-7: symlink-inside the run dir stays 200 under the production guard', async (t) => {
+  const app = fixture(t);
+  await app.start();
+  const auth = await login(app, app.accounts.admin);
+  const runDir = path.join(app.root, 'runs', 'ns-sec024');
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, 'evidence.txt'), 'inside-run');
+  const secret = path.join(app.root, 'outside-secret.txt');
+  fs.writeFileSync(secret, 'outside');
+  fs.symlinkSync(secret, path.join(runDir, 'leak.txt'));
+  fs.symlinkSync('evidence.txt', path.join(runDir, 'inside-link.txt'));
+
+  const inside = await getAsset(app, auth, 'ns-sec024', 'inside-link.txt');
+  assert.equal(inside.status, 200, 'FP-7: the in-tree symlink serves — the guard is not a ban on symlinks');
+  assert.equal(await inside.text(), 'inside-run');
+  assert.equal((await getAsset(app, auth, 'ns-sec024', 'leak.txt')).status, 403, 'neighbor: the escape is still refused');
+});
