@@ -611,7 +611,16 @@ pub fn effective_scope(cfg: &RunConfig) -> crate::scope::ScopePolicy {
     // the boundary should be wrong-proof before the first packet, not enforced
     // after an agent has already decided to go somewhere.
     if let Ok(Some(cap)) = verify_capability(cfg) {
-        let (constrained, _dropped) = cap.constrain(&p);
+        let (mut constrained, mut dropped) = cap.constrain(&p);
+        // The grant is also the ceiling on what the soft policy may promise:
+        // destructive methods survive only when the grant permits writes.
+        if !cap.permits(crate::policy::ActionKind::Write) {
+            constrained.soft.allow_destructive_methods = false;
+            dropped.push(format!("allow_destructive_methods — grant {} does not permit write", cap.id));
+        }
+        for d in dropped {
+            constrained.soft.notes.push(format!("outside the grant, dropped: {d}"));
+        }
         return constrained;
     }
     p
@@ -1541,14 +1550,29 @@ fn sms_ops(cfg: &RunConfig) -> String {
         None => String::new(),
     }
 }
+/// The vault directory this run writes: the app-set project store first, then
+/// the project store under `cwd` (so the REPL launch path, which sets no
+/// `vault_dir`, lands in the same vault CLI/web runs write), then the run
+/// workdir, then here. Pure — the caller injects the working directory.
+pub fn resolve_vault_dir(cfg: &RunConfig, cwd: &str) -> String {
+    if let Some(v) = cfg.vault_dir.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        return v.trim_end_matches('/').to_string();
+    }
+    let cwd = cwd.trim().trim_end_matches('/');
+    if !cwd.is_empty() {
+        return format!("{cwd}/.neurosploit/vault");
+    }
+    cfg.workdir.as_deref().map(str::trim).filter(|w| !w.is_empty())
+        .map(|w| w.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| ".".into())
+}
+
 /// Resolve the vault directory + this run's file stem. Prefer `.neurosploit/vault`
 /// (persistent project store) set by the app; fall back to the run workdir. Returns
 /// (jsonl_append_path, json_consolidated_path).
 fn vault_paths(cfg: &RunConfig) -> (String, String) {
-    let dir = cfg.vault_dir.clone()
-        .or_else(|| cfg.workdir.clone())
-        .unwrap_or_else(|| ".".into());
-    let dir = dir.trim_end_matches('/').to_string();
+    let cwd = std::env::current_dir().map(|c| c.display().to_string()).unwrap_or_default();
+    let dir = resolve_vault_dir(cfg, &cwd);
     let _ = std::fs::create_dir_all(&dir);
     // Per-run file stem = the run id (workdir basename), so vaults don't collide.
     let stem = cfg.workdir.as_deref()
@@ -2036,6 +2060,7 @@ fn provision_allowed(cfg: &RunConfig) -> bool {
 }
 
 fn tool_run_cfg(cfg: &RunConfig) -> crate::toolbox::ToolRunConfig {
+    let grant = verify_capability(cfg).ok().flatten();
     crate::toolbox::ToolRunConfig {
         sandbox: cfg.sandbox.clone(),
         provision: provision_allowed(cfg),
@@ -2043,6 +2068,9 @@ fn tool_run_cfg(cfg: &RunConfig) -> crate::toolbox::ToolRunConfig {
         audit_dir: cfg.workdir.as_ref().map(|w| std::path::PathBuf::from(w).join("toolbox")),
         scope: Some(effective_scope(cfg)),
         constraints: operator_constraints(cfg),
+        max_action: grant.as_ref().map(|c| c.max_action),
+        max_risk: grant.as_ref().map(|c| c.max_risk),
+        grant_id: grant.map(|c| c.id),
     }
 }
 
@@ -2102,6 +2130,10 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
             };
         }
     };
+    // The grant clamps what the local safety policy may promise before anything
+    // renders it — the summary below must show the ceilings in force, not the
+    // operator's wishes.
+    let clamped = grant.as_ref().map(|c| cfg.policy.clamp_to_grant(c)).unwrap_or_default();
     let audit = audit_log(&cfg);
     let cap_id = grant.as_ref().map(|c| c.id.clone()).unwrap_or_default();
     let policy_scope = effective_scope(&cfg);
@@ -2111,9 +2143,10 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
             .tool("neurosploit")
             .capability(&cap_id)
             .result(&format!(
-                "{} · {}",
+                "{} · {}{}",
                 grant.as_ref().map(|c| c.summary()).unwrap_or_else(|| "no capability token — local configuration only".into()),
-                cfg.policy.safety.summary()
+                cfg.policy.safety.summary(),
+                if clamped.is_empty() { String::new() } else { format!(" · clamped to the grant: {}", clamped.join("; ")) }
             )),
     );
     if let Some(c) = &grant {
@@ -3768,11 +3801,15 @@ fn whitebox_user_prompt(ag: &Agent, ctx: &str) -> String {
 /// Greybox engagement: review the source code AND exploit the running app in one
 /// pipeline — code-review findings become *leads* that guide live exploitation
 /// (with credentials/auth so testing is authenticated).
-pub async fn run_greybox(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
+pub async fn run_greybox(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<String>) -> RunOutput {
     let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
     };
+    // The grant clamps the local safety policy at this entry too.
+    if let Ok(Some(cap)) = verify_capability(&cfg) {
+        cfg.policy.clamp_to_grant(&cap);
+    }
 
     pool.set_progress(tx.clone());
     let repo = cfg.repo.clone().unwrap_or_default();
@@ -9501,14 +9538,7 @@ async fn agent_tool_round(
         "TARGET: {}\n\n{}\n\nRECON FACTS (truncated):\n{}\n\nGather more recon with real tools, one call at a time.",
         cfg.target, catalog, recon_trim
     );
-    let run_cfg = crate::toolbox::ToolRunConfig {
-        sandbox: cfg.sandbox.clone(),
-        provision: provision_allowed(cfg),
-        timeout_secs: Some(180),
-        audit_dir: cfg.workdir.as_ref().map(|w| std::path::PathBuf::from(w).join("toolbox")),
-        scope: Some(effective_scope(cfg)),
-        constraints: operator_constraints(cfg),
-    };
+    let run_cfg = tool_run_cfg(cfg);
     let agentic_cfg = crate::agentic_tools::AgenticConfig::new(cfg.stealth);
     let result = crate::agentic_tools::run(pool, "toolbox", TOOLBOX_SYS, &user, &cfg.target, run_cfg, agentic_cfg, tx).await;
     if result.runs.is_empty() {
@@ -11607,5 +11637,140 @@ mod sec004a_tests {
         assert_eq!(args.last().unwrap(), url);
         assert_eq!(args.iter().filter(|a| *a == url).count(), 1);
         assert!(crate::graphql_probe::introspection_command("https://t/$(id)", &drops).is_none());
+    }
+}
+
+/// SEC-024: the verified grant is the ceiling — on scope (C2), on the dispatch
+/// config (C4's other half), and on where the vault lives (C5).
+#[cfg(test)]
+mod sec024_grant_tests {
+    use super::*;
+    use crate::policy::ActionKind;
+    use crate::scope::Action;
+
+    fn cfg(extra: serde_json::Value) -> RunConfig {
+        let mut base = serde_json::json!({"target": "app.example.com", "models": []});
+        base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(base).expect("RunConfig from json")
+    }
+
+    fn grant(id: &str, max: ActionKind, max_risk: f64) -> crate::capability::Capability {
+        crate::capability::Capability {
+            id: id.into(),
+            issuer: "client@example.com".into(),
+            subject: "red-team".into(),
+            scope: vec!["*.example.com".into()],
+            exclude: vec!["payments.example.com".into()],
+            environment: crate::policy::Environment::Production,
+            max_action: max,
+            max_risk,
+            expires_at: 0,
+            not_before: 0,
+            reference: "SOW-2026-14".into(),
+        }
+    }
+
+    fn token(id: &str, max: ActionKind) -> String {
+        std::env::set_var("NEUROSPLOIT_CAPABILITY_KEY", "sec024-key");
+        grant(id, max, 3.5).issue(b"sec024-key")
+    }
+
+    #[test]
+    fn a_probe_only_grant_folds_the_destructive_flag_and_names_the_grant() {
+        let mut c = cfg(serde_json::json!({"capability": token("cap-024", ActionKind::ProbeExploit)}));
+        c.scope.allow("app.example.com");
+        c.scope.allow("unrelated.test"); // the operator typed it; the grant does not cover it
+        c.scope.soft.allow_destructive_methods = true;
+        let eff = effective_scope(&c);
+        // Scope: local entries the grant does not cover are dropped and named.
+        assert!(eff.in_hard_scope("https://app.example.com/x"));
+        assert!(!eff.in_hard_scope("https://unrelated.test/"), "a host outside the grant must not survive");
+        assert!(!eff.in_hard_scope("https://payments.example.com/"), "the grant's own exclusion holds");
+        assert!(eff.soft.notes.iter().any(|n| n.contains("unrelated.test")), "{:?}", eff.soft.notes);
+        // Soft policy: destructive methods fold to the grant's write ceiling.
+        assert!(!eff.soft.allow_destructive_methods);
+        assert!(
+            eff.soft.notes.iter().any(|n| n.contains("allow_destructive_methods") && n.contains("cap-024")),
+            "the drop must name the grant: {:?}",
+            eff.soft.notes
+        );
+        // And the request itself is refused at the scope chokepoint.
+        let d = eff.check("https://app.example.com/x", Action::Destructive);
+        assert!(!d.allowed(), "a destructive request must not survive the grant: {}", d.reason());
+        // The dispatch ceilings travel with the same grant (C4's config half).
+        let rc = tool_run_cfg(&c);
+        assert_eq!(rc.max_action, Some(ActionKind::ProbeExploit));
+        assert_eq!(rc.max_risk, Some(3.5));
+        assert_eq!(rc.grant_id.as_deref(), Some("cap-024"));
+    }
+
+    #[test]
+    fn tn2_removing_the_destructive_fold_reddens_the_scope_test() {
+        // The named red state — "probe-only grant + allow_destructive_methods=true
+        // local policy passes Destructive" — is what the mutation opens: the
+        // local policy on its own honors the flag.
+        let mut c = cfg(serde_json::json!({"capability": token("cap-024", ActionKind::ProbeExploit)}));
+        c.scope.allow("app.example.com");
+        c.scope.soft.allow_destructive_methods = true;
+        let d = c.scope.check("https://app.example.com/x", Action::Destructive);
+        assert!(d.allowed(), "the mutant state: no fold, the local flag is honored");
+        // The production fold must keep that closed — TN-2 reddens here when
+        // the fold is removed.
+        let eff = effective_scope(&c);
+        assert!(
+            !eff.check("https://app.example.com/x", Action::Destructive).allowed(),
+            "TN-2 must redden: Destructive passes under a probe-only grant"
+        );
+        // Source-text control: the fold is one line in effective_scope.
+        // Markers are assembled at runtime — a literal here would match itself.
+        let marker = format!("constrained.soft.allow_destructive_methods = {};", "false");
+        let neighbor = format!("cap.constrain(&{})", "p");
+        let src = include_str!("pipeline.rs");
+        assert_eq!(src.split(&marker).count() - 1, 1, "CONTROL-grep: the destructive fold must appear exactly once");
+        let mutated = src.replace(&marker, "");
+        assert_eq!(mutated.split(&marker).count() - 1, 0, "the mutation must remove the fold");
+        assert_eq!(mutated.split(&neighbor).count() - 1, 1, "the constrain fold must survive untouched");
+    }
+
+    #[test]
+    fn fp2_a_write_grant_leaves_destructive_testing_authorized() {
+        // The grant is a ceiling, not a ban: a write grant + destructive local
+        // policy stays exactly as destructive as the operator configured it.
+        let mut c = cfg(serde_json::json!({"capability": token("cap-024w", ActionKind::Write)}));
+        c.scope.allow("app.example.com");
+        c.scope.soft.allow_destructive_methods = true;
+        let eff = effective_scope(&c);
+        assert!(eff.soft.allow_destructive_methods, "a write grant must not disable what the operator authorized");
+        assert!(eff.check("https://app.example.com/x", Action::Destructive).allowed());
+    }
+
+    #[test]
+    fn fp3_without_a_token_local_configuration_reigns() {
+        // No token at all — the legacy layout. C2/C3/C4 make no change.
+        let mut c = cfg(serde_json::json!({}));
+        c.scope.allow("app.example.com");
+        c.scope.soft.allow_destructive_methods = true;
+        let eff = effective_scope(&c);
+        assert!(eff.soft.allow_destructive_methods, "no grant, no fold");
+        assert!(eff.check("https://app.example.com/x", Action::Destructive).allowed());
+        assert!(c.policy.safety.summary().contains("write allowed"), "{}", c.policy.safety.summary());
+        let rc = tool_run_cfg(&c);
+        assert!(rc.max_action.is_none(), "no grant: no action ceiling");
+        assert!(rc.max_risk.is_none(), "no grant: no risk ceiling");
+        assert!(rc.grant_id.is_none(), "no grant: nothing to name");
+    }
+
+    #[test]
+    fn the_vault_dir_follows_the_declared_chain() {
+        // The chain, in order: the app-set vault_dir, then the project store
+        // under cwd (the REPL launch path), then the run workdir, then here.
+        let explicit = cfg(serde_json::json!({"vault_dir": "/srv/proj-vault/"}));
+        assert_eq!(resolve_vault_dir(&explicit, "/wherever"), "/srv/proj-vault");
+        let plain = cfg(serde_json::json!({}));
+        assert_eq!(resolve_vault_dir(&plain, "/work"), "/work/.neurosploit/vault");
+        assert_eq!(resolve_vault_dir(&plain, "/work/"), "/work/.neurosploit/vault");
+        let run_only = cfg(serde_json::json!({"workdir": "/runs/r1"}));
+        assert_eq!(resolve_vault_dir(&run_only, ""), "/runs/r1");
+        assert_eq!(resolve_vault_dir(&plain, ""), ".");
     }
 }

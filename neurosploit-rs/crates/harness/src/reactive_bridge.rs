@@ -1134,6 +1134,7 @@ pub async fn run_reactive(
                 // Impactful, cost-aware worker: plan → run real tools → observe →
                 // decide, bounded by the shared budget. Every tool call is recorded
                 // by the activity store, and identical commands are reused.
+                let grant = crate::pipeline::verify_capability(&cfg).ok().flatten();
                 let run_cfg = crate::toolbox::ToolRunConfig {
                     sandbox: cfg.sandbox.clone(),
                     // A sandbox is a throwaway Kali container, and installing a
@@ -1148,6 +1149,9 @@ pub async fn run_reactive(
                     audit_dir: cfg.workdir.as_ref().map(|w| std::path::PathBuf::from(w).join("toolbox")),
                     scope: Some(crate::pipeline::effective_scope(&cfg)),
                     constraints: (*constraints).clone(),
+                    max_action: grant.as_ref().map(|c| c.max_action),
+                    max_risk: grant.as_ref().map(|c| c.max_risk),
+                    grant_id: grant.map(|c| c.id),
                 };
                 let mut ac = crate::agentic_tools::AgenticConfig::new(cfg.stealth);
                 ac.max_rounds = rounds_for(intent.priority);

@@ -4645,7 +4645,7 @@ function withConfigLock(name, fn) {
 // Redaction: integration GETs mask secret-named leaves; the vault IS a secret
 // store, so every string value in it is masked. `?reveal=1` needs tier D, and
 // a PUT carrying sentinels back keeps the stored value (round-trip).
-const SECRET_KEY_RE = /(token|secret|pat|password|passwd|credential|api[-_]?key|private[-_]?key|access[-_]?key)/i;
+const SECRET_KEY_RE = /(token|secret|pat|password|passwd|credential|api[-_]?key|private[-_]?key|access[-_]?key|webhook)/i;
 function maskSentinel(value) {
   return { __masked__: true, preview: `…${String(value).slice(-4)}` };
 }
@@ -6726,4 +6726,7 @@ module.exports = {
   // SEC-013a integration URL allowlist (H6). isAllowedIntegrationUrl is the
   // SEC-016 A9 auto-activation seam; validateIntegration takes {resolve, fetchFn}.
   isAllowedIntegrationUrl, integrationUrlAllowed, isPrivateAddress, validateIntegration,
+  // SEC-024 masking seam: the stored-key coverage matrix asserts the exported
+  // production regex, never a copy of it.
+  maskSecrets, SECRET_KEY_RE,
 };

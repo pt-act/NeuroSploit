@@ -381,3 +381,108 @@ test('TN-6 control: stubbing the exported seam reddens the A9 probe criterion', 
   assert.equal(r.code, 'url-not-allowed', 'neighbor: the real surface still refuses');
   assert.equal(calls.length, 0);
 });
+
+// ---- SEC-024 (F-05) — vault/capability hardening: masking seam tests ----
+
+const WEBHOOK_VALUE = 'https://hooks.slack.com/services/T0/B0/CANARYWEBHOOKVALUE0123456789';
+
+test('SEC-024 C8a: slack webhook masking over HTTP — bodies never carry the value, the stored config round-trips through restoreSentinels unchanged', async (t) => {
+  const app = fixture(t);
+  await app.start();
+  const { headers } = await app.login();
+  const counts = mockTransport(t); // any validation fetch would land on these counters
+  const configPath = path.join(app.configDir, 'integrations.json');
+
+  const put = await app.request('/api/config/integrations/slack', {
+    method: 'PUT',
+    body: { config: { webhook: WEBHOOK_VALUE, channel: '#alerts' } },
+    headers,
+  });
+  assert.equal(put.status, 200);
+  const putText = await put.text();
+  assert.ok(!putText.includes(WEBHOOK_VALUE), 'C8a: the PUT response must not contain the webhook value');
+  assert.ok(putText.includes('__masked__'), 'C8a: the webhook comes back as a masked sentinel');
+  assert.ok(putText.includes('…6789'), 'C8a: the sentinel previews only the last 4 characters');
+
+  const getList = await app.request('/api/config/integrations', { headers });
+  assert.equal(getList.status, 200);
+  const getText = await getList.text();
+  assert.ok(!getText.includes(WEBHOOK_VALUE), 'C8a: the GET list must not contain the webhook value');
+  const listed = JSON.parse(getText).find((i) => i.id === 'slack');
+  assert.equal(listed.config.webhook.__masked__, true);
+  assert.equal(listed.config.webhook.preview, '…6789');
+  assert.equal(listed.config.channel, '#alerts', 'non-secret keys stay readable');
+
+  // Masking is display-side: the vault on disk keeps the real value.
+  const stored = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.equal(stored.find((i) => i.id === 'slack').config.webhook, WEBHOOK_VALUE, 'the stored config keeps the real value');
+
+  // Sentinel round-trip: PUTting the masked entry back keeps the stored secret —
+  // restoreSentinels substitutes the stored value for the sentinel, so the value
+  // survives a save-without-retyping cycle without ever crossing the wire.
+  const put2 = await app.request('/api/config/integrations/slack', {
+    method: 'PUT', body: { config: listed.config }, headers,
+  });
+  assert.equal(put2.status, 200);
+  const put2Text = await put2.text();
+  assert.ok(!put2Text.includes(WEBHOOK_VALUE), 'the round-trip response is masked too');
+  const after = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.equal(after.find((i) => i.id === 'slack').config.webhook, WEBHOOK_VALUE, 'restoreSentinels kept the stored value');
+  assert.equal(counts.http + counts.https + counts.dns, 0, 'hermetic: slack validation without a bot token never fetches');
+});
+
+test('SEC-024 C8b: stored-key coverage matrix — every console form key is matched by SECRET_KEY_RE or declared non-secret', async (t) => {
+  const { mod } = loadCopy(t);
+  assert.equal(typeof mod.maskSecrets, 'function', 'the masking seam is exported');
+  assert.ok(mod.SECRET_KEY_RE instanceof RegExp, 'the secret-key regex is exported');
+  // The eight providers' form keys (app.js:6947–6989), exactly the spec's set.
+  const secretKeys = ['token', 'pat', 'apitoken', 'webhook', 'accesskey', 'secretkey', 'clientsecret'];
+  const nonSecretKeys = ['url', 'project', 'email', 'channel', 'port', 'transport', 'region', 'profile', 'rolearn', 'serviceaccount', 'tenantid', 'clientid', 'subscriptionid'];
+  assert.equal(secretKeys.length + nonSecretKeys.length, 20, 'the stored-key set is exactly these 20');
+  for (const k of secretKeys) {
+    assert.equal(mod.SECRET_KEY_RE.test(k), true, `${k} must be masked by the production regex`);
+  }
+  for (const k of nonSecretKeys) {
+    assert.equal(mod.SECRET_KEY_RE.test(k), false, `${k} is declared non-secret and must not match`);
+  }
+});
+
+test('SEC-024 TN-6 control: deleting `webhook` from SECRET_KEY_RE reddens the C8a webhook masking criterion', async (t) => {
+  const app = fixture(t);
+  const serverFile = path.join(app.root, 'web', 'server.js');
+  fs.writeFileSync(serverFile, mutate(
+    fs.readFileSync(serverFile, 'utf8'),
+    '|access[-_]?key|webhook)/i',
+    '|access[-_]?key)/i',
+    'SEC-024 TN-6',
+  ));
+  await app.start();
+  const { headers } = await app.login();
+  const put = await app.request('/api/config/integrations/slack', {
+    method: 'PUT',
+    body: { config: { webhook: WEBHOOK_VALUE, secretkey: 'SUPER-SECRET-KEY-VALUE' } },
+    headers,
+  });
+  assert.equal(put.status, 200);
+  const text = await put.text();
+  assert.ok(text.includes(WEBHOOK_VALUE), 'SEC-024 TN-6 must redden: the webhook value is returned unmasked');
+  assert.ok(!text.includes('SUPER-SECRET-KEY-VALUE'), 'neighbor: the secretkey is still masked');
+});
+
+test('SEC-024 FP-6: a non-secret integration key (project) PUT → value round-trips unmasked', async (t) => {
+  const app = fixture(t);
+  await app.start();
+  const { headers } = await app.login();
+  const put = await app.request('/api/config/integrations/slack', {
+    method: 'PUT',
+    body: { config: { project: 'proj-value', tenantid: 'tenant-42' } },
+    headers,
+  });
+  assert.equal(put.status, 200);
+  const text = await put.text();
+  assert.ok(text.includes('proj-value'), 'FP-6: the non-secret value round-trips unmasked');
+  assert.ok(text.includes('tenant-42'), 'FP-6: the other declared non-secret key too');
+  const getList = await app.request('/api/config/integrations', { headers });
+  const listed = JSON.parse(await getList.text()).find((i) => i.id === 'slack');
+  assert.equal(listed.config.project, 'proj-value', 'FP-6: the GET list shows it plain as well');
+});

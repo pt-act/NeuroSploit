@@ -669,6 +669,29 @@ impl EngagementPolicy {
         }
     }
 
+    /// Clamp this policy to the grant: the token is the ceiling on what the
+    /// operator's own settings may promise. Returns the restrictions actually
+    /// applied, for the audit line.
+    pub fn clamp_to_grant(&mut self, cap: &crate::capability::Capability) -> Vec<String> {
+        let mut applied = Vec::new();
+        if cap.max_risk < self.safety.max_effective_risk {
+            applied.push(format!(
+                "max_effective_risk {:.2} -> {:.2} (grant {})",
+                self.safety.max_effective_risk, cap.max_risk, cap.id
+            ));
+            self.safety.max_effective_risk = cap.max_risk;
+        }
+        if self.safety.allow_write && !cap.permits(ActionKind::Write) {
+            self.safety.allow_write = false;
+            applied.push(format!("allow_write disabled (grant {} does not permit write)", cap.id));
+        }
+        if self.safety.allow_disruptive && !cap.permits(ActionKind::Disruptive) {
+            self.safety.allow_disruptive = false;
+            applied.push(format!("allow_disruptive disabled (grant {} does not permit disruptive)", cap.id));
+        }
+        applied
+    }
+
     pub fn prompt_block(&self) -> String {
         let mut s = self.reasoning.prompt_block();
         s.push('\n');
@@ -822,5 +845,75 @@ mod tests {
             assert_eq!(Environment::parse(s), Some(want), "{s}");
         }
         assert_eq!(Environment::parse("banana"), None);
+    }
+
+    /// The probe-only grant fixture: the probe/exploit ceiling with no write
+    /// and no disruptive, and a risk ceiling below the web profile's.
+    fn probe_grant() -> crate::capability::Capability {
+        crate::capability::Capability {
+            id: "cap-003".into(),
+            issuer: "client@example.com".into(),
+            subject: "red-team".into(),
+            scope: vec!["*.example.com".into()],
+            exclude: vec![],
+            environment: Environment::Production,
+            max_action: ActionKind::ProbeExploit,
+            max_risk: 2.5,
+            expires_at: 0,
+            not_before: 0,
+            reference: "SOW-2026-14".into(),
+        }
+    }
+
+    #[test]
+    fn a_probe_only_grant_clamps_the_policy_and_names_the_grant() {
+        let mut p = EngagementPolicy::web(Environment::Production);
+        assert!(p.safety.summary().contains("write allowed"), "precondition: the web profile allows writes");
+        let applied = p.clamp_to_grant(&probe_grant());
+        assert_eq!(applied.len(), 3, "risk ceiling + write + disruptive: {applied:?}");
+        for a in &applied {
+            assert!(a.contains("cap-003"), "every restriction must name the grant: {a}");
+        }
+        assert_eq!(p.safety.max_effective_risk, 2.5);
+        assert!(!p.safety.allow_write);
+        assert!(!p.safety.allow_disruptive);
+        assert!(p.safety.summary().contains("write blocked"), "{}", p.safety.summary());
+        assert!(p.prompt_block().contains("write blocked"), "the prompt must state the clamped rule");
+        // The clamp only narrows: a ceiling the operator already set lower is
+        // untouched by a more permissive grant.
+        let mut tight = EngagementPolicy::web(Environment::Production);
+        tight.safety.max_effective_risk = 2.0;
+        let applied = tight.clamp_to_grant(&probe_grant());
+        assert!(!applied.iter().any(|a| a.contains("max_effective_risk")), "{applied:?}");
+        assert_eq!(tight.safety.max_effective_risk, 2.0);
+    }
+
+    #[test]
+    fn tn3_dropping_the_clamp_leaves_the_policy_claiming_writes_allowed() {
+        // The degraded composition — the mutation is one dropped call to
+        // `clamp_to_grant`, and the red state it opens is a rendered summary
+        // that still claims writes allowed under a probe-only grant.
+        let unclamped = EngagementPolicy::web(Environment::Production);
+        assert!(unclamped.safety.summary().contains("write allowed"), "the mutant state: no clamp, the claim is unchanged");
+        assert!(unclamped.prompt_block().contains("write allowed"), "the mutant prompt keeps promising writes");
+        // Neighbors of the same decision: the numbers around it do not move.
+        assert!(unclamped.safety.summary().contains("ceiling 3.50"));
+        // The production composition flips exactly that claim — if
+        // `clamp_to_grant` stops disabling writes, TN-3 reddens here.
+        let mut p = EngagementPolicy::web(Environment::Production);
+        p.clamp_to_grant(&probe_grant());
+        assert!(!p.safety.summary().contains("write allowed"), "TN-3 must redden: the summary still claims writes allowed under a probe-only grant");
+        assert!(p.prompt_block().contains("write blocked"));
+        // Source-text control: the mutation is the clamp call at the run entry
+        // in pipeline.rs — that one line, and only that one (the greybox entry
+        // keeps its own). Markers are assembled at runtime: a literal here
+        // would itself match the grep.
+        let marker = format!("cfg.policy.clamp_to_grant({})", "c");
+        let neighbor = format!("cfg.policy.clamp_to_grant(&{})", "cap");
+        let src = include_str!("pipeline.rs");
+        assert_eq!(src.split(&marker).count() - 1, 1, "CONTROL-grep: the run() clamp call must appear exactly once");
+        let mutated = src.replace(&marker, "");
+        assert_eq!(mutated.split(&marker).count() - 1, 0, "the mutation must drop the clamp call");
+        assert_eq!(mutated.split(&neighbor).count() - 1, 1, "the greybox entry must keep its clamp");
     }
 }
