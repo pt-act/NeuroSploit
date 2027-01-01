@@ -364,6 +364,10 @@ const JOBS_DIR = path.join(ROOT, '.neurosploit', 'web-jobs');
 function jobFile(id) { return path.join(JOBS_DIR, `${id}.json`); }
 function persistJob(job) {
   if (!job) return;
+  // The sweeper's deleteJobFile is final: a job evicted from the map must never
+  // be re-created on disk. Late writes do arrive — a stale throttle timer or a
+  // straggler stream event — and would resurrect web-jobs/<id>.json forever.
+  if (!jobs.has(job.id)) return;
   try {
     fs.mkdirSync(JOBS_DIR, { recursive: true });
     const snap = job.snapshot();
