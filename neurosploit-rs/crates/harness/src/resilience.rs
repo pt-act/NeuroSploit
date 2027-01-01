@@ -618,12 +618,14 @@ impl RunSnapshot {
         self.timestamp = chrono_now();
     }
 
-    /// Persist snapshot to the run's workdir.
+    /// Persist snapshot to the run's workdir. Raw by design — it is resume
+    /// state (findings must round-trip) — with `0600` as the compensating
+    /// control.
     pub fn save(&self, workdir: &str) -> std::io::Result<()> {
         let path = Path::new(workdir).join("run_snapshot.json");
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(path, json)
+        crate::state::write_private(&path, json.as_bytes())
     }
 
     /// Load a previous snapshot from a workdir.
@@ -659,6 +661,30 @@ fn chrono_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-008 (C5): the resume snapshot stays raw by design but is written
+    /// private — 0600 as the compensating control.
+    #[test]
+    fn sec008_run_snapshot_is_private_0600() {
+        let d = std::env::temp_dir().join(format!("ns-sec008-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let s = RunSnapshot {
+            target: "https://app.example.com/".into(),
+            recon: "{}".into(),
+            agents_completed: vec![],
+            agents_pending: vec![],
+            findings_so_far: vec![],
+            phase: "recon".into(),
+            timestamp: "t".into(),
+        };
+        s.save(d.to_str().unwrap()).unwrap();
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(d.join("run_snapshot.json")).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode, 0o600, "run_snapshot.json is raw-by-design but must be 0600");
+    }
 
     #[test]
     fn classify_transient_errors() {

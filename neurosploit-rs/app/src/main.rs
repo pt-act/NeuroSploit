@@ -1851,6 +1851,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.verbose = verbose;
             cfg.instructions = focus;
             cfg.auth = auth;
+            slot_raw_auth(&mut cfg);
             cfg.sandbox = cli.sandbox.clone();
             cfg.neo4j = cli.neo4j.clone();
             cfg.stealth = cli.stealth;
@@ -2047,21 +2048,59 @@ fn cloud_credentials_missing(provider: &str) -> Option<String> {
     if ok { None } else { Some(format!("no {provider} credentials found. {hint}")) }
 }
 
+/// SEC-008: fold a live credential into the vault — `cfg.auth` carries the
+/// `$VAULT:auth` slot, the raw header only ever lives in the slot files.
+fn slot_auth(cfg: &mut RunConfig, auth: String) {
+    if harness::vault::enabled() {
+        let mut v = harness::vault::current();
+        if let Ok(id) = v.register("auth", &auth) {
+            cfg.auth = Some(format!("{}{}", harness::vault::SLOT_PREFIX, id));
+            return;
+        }
+    }
+    cfg.auth = Some(auth);
+}
+
+/// Slot an already-set raw `cfg.auth` (REPL `/auth`, `--auth`).
+fn slot_raw_auth(cfg: &mut RunConfig) {
+    let raw = cfg.auth.clone().unwrap_or_default();
+    if raw.trim().is_empty() || harness::vault::is_slot(&raw) {
+        return;
+    }
+    slot_auth(cfg, raw);
+}
+
 pub(crate) async fn apply_creds(cfg: &mut RunConfig, path: Option<&str>) {
-    let Some(p) = path else { return };
+    let Some(p) = path else {
+        slot_raw_auth(cfg);
+        return;
+    };
     let Some(c) = harness::creds::Creds::load(Path::new(p)) else {
         eprintln!("  [!] no usable credentials in {p}");
+        slot_raw_auth(cfg);
         return;
     };
     println!("  [*] loaded credentials from {p}");
     cfg.creds_path = Some(p.to_string());
+    slot_raw_auth(cfg);
     if cfg.auth.is_none() {
-        cfg.auth = c.auth_header();
+        if let Some(h) = c.auth_header() {
+            slot_auth(cfg, h);
+        }
     }
+    let slotted = harness::vault::enabled();
     // Multiple identities/roles → access-control testing (IDOR/BOLA/BFLA/privesc).
-    if let Some(ri) = c.roles_instruction() {
+    let ri = if slotted {
+        let mut v = harness::vault::current();
+        c.roles_instruction_slot(&mut v)
+    } else {
+        c.roles_instruction()
+    };
+    if let Some(ri) = ri {
         if cfg.auth.is_none() {
-            cfg.auth = c.roles.iter().find_map(|r| r.header_line());
+            if let Some(h) = c.roles.iter().find_map(|r| r.header_line()) {
+                slot_auth(cfg, h);
+            }
         }
         let base = cfg.instructions.clone().unwrap_or_default();
         cfg.instructions = Some(format!("{ri}\n{base}"));
@@ -2100,11 +2139,17 @@ pub(crate) async fn apply_creds(cfg: &mut RunConfig, path: Option<&str>) {
             match harness::creds::login(login).await {
                 Ok((auth, note)) => {
                     println!("  [*] authenticated — {note}");
-                    cfg.auth = Some(auth);
+                    slot_auth(cfg, auth);
                 }
                 Err(e) => {
                     eprintln!("  [!] auto-login failed ({e}); agents will attempt to log in themselves");
-                    if let Some(instr) = c.login_instruction() {
+                    let instr = if slotted {
+                        let mut v = harness::vault::current();
+                        c.login_instruction_slot(&mut v)
+                    } else {
+                        c.login_instruction()
+                    };
+                    if let Some(instr) = instr {
                         let base = cfg.instructions.clone().unwrap_or_default();
                         cfg.instructions = Some(format!("{instr}\n{base}"));
                     }
@@ -2216,6 +2261,8 @@ pub(crate) fn spawn_engagement(base: &Path, mut cfg: RunConfig, mut mcp: bool, m
         .join(".neurosploit").join("vault");
     std::fs::create_dir_all(&vault_dir).ok();
     cfg.vault_dir = Some(vault_dir.display().to_string());
+    // SEC-008: bind the slot vault to this run (slots.json + $NS_VAULT files).
+    harness::vault::activate(&mut cfg, &workdir);
     // PoC scratch dir: agents write custom exploit scripts here (see doctrine).
     let pocs = workdir.join("pocs");
     std::fs::create_dir_all(&pocs).ok();
@@ -2330,6 +2377,7 @@ pub(crate) fn report_raw(target: &str, findings: &[harness::types::Finding], wor
 /// Generate the report + final status for a finished run, ensuring the workdir
 /// is always recorded (even on an aborted/partial run).
 pub(crate) fn finalize_run(mut out: RunOutput, workdir: &Path) -> RunOutput {
+    harness::vault::deactivate();
     if out.workdir.is_empty() { out.workdir = workdir.display().to_string(); }
     if out.target.is_empty() {
         out.target = workdir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();

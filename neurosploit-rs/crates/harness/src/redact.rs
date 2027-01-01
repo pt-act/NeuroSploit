@@ -95,12 +95,12 @@ fn cookie_attr(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "path" | "domain" | "expires" | "max-age" | "samesite" | "priority")
 }
 
-fn already_redacted(v: &str) -> bool {
+pub(crate) fn already_redacted(v: &str) -> bool {
     v.starts_with(PLACEHOLDER) || v.starts_with('$') || v.starts_with("{{") || v.contains('•') || v.chars().all(|c| c == '*' || c == 'x' || c == 'X')
 }
 
 /// Strong enough to be replaced in free prose without wiping ordinary words.
-fn distinctive(v: &str) -> bool {
+pub(crate) fn distinctive(v: &str) -> bool {
     if v.chars().count() < 6 {
         return false;
     }

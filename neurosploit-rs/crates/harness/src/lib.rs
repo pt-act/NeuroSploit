@@ -161,6 +161,7 @@ pub mod typesafe_agent;
 pub mod tunnel;
 pub mod uncertainty;
 pub mod validation;
+pub mod vault;
 pub mod waf;
 pub mod wire;
 
