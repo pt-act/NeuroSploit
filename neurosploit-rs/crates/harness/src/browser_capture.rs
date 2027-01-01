@@ -151,6 +151,7 @@ fn auth_json(cfg: &RunConfig) -> String {
     let Some(auth) = cfg.auth.as_deref().filter(|s| !s.trim().is_empty()) else {
         return "{}".into();
     };
+    let auth = crate::vault::current().resolve(auth);
     match auth.split_once(':') {
         Some((k, v)) if !k.trim().is_empty() => {
             let mut m = serde_json::Map::new();

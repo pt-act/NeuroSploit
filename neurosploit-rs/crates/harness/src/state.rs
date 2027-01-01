@@ -37,9 +37,16 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// either the old content, the new content, or nothing (with the old content
 /// one step away in `.bak`).
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_atomic_mode(path, data, None)
+}
+
+/// [`write_atomic`], with the tmp file created at `mode` when given (Unix).
+/// `None` is exactly [`write_atomic`] — the SEC-014 rotation contract is
+/// untouched. The mode is set at tmp creation, before any byte is written.
+pub fn write_atomic_mode(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
     let tmp = tmp_path(path);
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = create_with_mode(&tmp, mode)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -52,6 +59,54 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+fn create_with_mode(path: &Path, mode: Option<u32>) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        if let Some(m) = mode {
+            o.mode(m);
+        }
+        o.open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        std::fs::File::create(path)
+    }
+}
+
+/// Write `bytes` to `path` as a private file: the parent dir is created `0700`
+/// and the file is `0600` — and stays `0600` even when the path already
+/// existed (a mode set at creation alone would silently keep a pre-existing
+/// `0644` file's mode).
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    let mut f = create_with_mode(path, Some(0o600))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
 }
 
 /// What [`load_json`] found at a state path.

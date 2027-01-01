@@ -101,6 +101,32 @@ impl Cloud {
     }
 }
 
+/// A secret temp file (the inline GCP SA JSON) removed when dropped. The
+/// process holds it while the provider CLIs run; dropping — process exit, or
+/// [`drop_temp_secrets`] — deletes it.
+pub struct TempSecretFile {
+    path: std::path::PathBuf,
+}
+
+impl Drop for TempSecretFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+static TEMP_SECRETS: std::sync::Mutex<Vec<TempSecretFile>> = std::sync::Mutex::new(Vec::new());
+
+/// Drop every held temp secret file (tests; production drops at exit).
+pub fn drop_temp_secrets() {
+    TEMP_SECRETS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The private vault-ish dir for process-scoped secret temp files: created
+/// `0700` on demand, one per pid.
+fn private_temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("neurosploit-vault-{}", std::process::id()))
+}
+
 /// A named identity/role for multi-user access-control testing (IDOR / BOLA /
 /// BFLA / privilege escalation). Each carries ONE way to authenticate.
 #[derive(Default, Debug, Clone)]
@@ -154,6 +180,22 @@ impl Identity {
         if let Some(h) = self.header_line() { format!("{} → send `{}`", self.name, h) }
         else if !self.login_url.is_empty() { format!("{} → log in at {} as {}:{} and reuse the session", self.name, self.login_url, self.username, self.password) }
         else { format!("{} → (no usable credential)", self.name) }
+    }
+
+    /// [`Identity::describe`] slotted: the prompt names a slot file, never a
+    /// value. The secret is registered under the (sanitized) role name.
+    pub fn describe_slot(&self, vault: &mut crate::vault::Vault) -> String {
+        if let Some(h) = self.header_line() {
+            let id = crate::vault::slot_id(&self.name);
+            let _ = vault.register(&id, &h);
+            format!("{} → send the header file $NS_VAULT/{id}.header", self.name)
+        } else if !self.login_url.is_empty() {
+            let id = crate::vault::slot_id(&self.name);
+            let _ = vault.register(&id, &self.password);
+            format!("{} → log in at {} as {} (password in $NS_VAULT/{id}.password)", self.name, self.login_url, self.username)
+        } else {
+            format!("{} → (no usable credential)", self.name)
+        }
     }
 
     /// Explicitly declared as the no-credential anonymous context (so a
@@ -379,8 +421,18 @@ impl Creds {
     /// instructs the agent to test cross-role access (IDOR/BOLA, BFLA, privesc)
     /// by acting as each role against the others' objects and functions.
     pub fn roles_instruction(&self) -> Option<String> {
+        self.roles_instruction_with(&mut |r| r.describe())
+    }
+
+    /// [`Creds::roles_instruction`] with every identity slotted: each line
+    /// names a slot file, never a value.
+    pub fn roles_instruction_slot(&self, vault: &mut crate::vault::Vault) -> Option<String> {
+        self.roles_instruction_with(&mut |r| r.describe_slot(vault))
+    }
+
+    fn roles_instruction_with(&self, describe: &mut dyn FnMut(&Identity) -> String) -> Option<String> {
         if self.roles.len() < 2 { return None; }
-        let list = self.roles.iter().map(|r| format!("  - {}", r.describe())).collect::<Vec<_>>().join("\n");
+        let list = self.roles.iter().map(|r| format!("  - {}", describe(r))).collect::<Vec<_>>().join("\n");
         Some(format!(
             "MULTI-ROLE ACCESS CONTROL — you have {} identities:\n{list}\n\
              Authenticate as EACH identity (use its header on every request, or log in first for a login: role and \
@@ -414,11 +466,13 @@ impl Creds {
             e.push(("AWS_DEFAULT_REGION".into(), c.aws_region.clone()));
             e.push(("AWS_REGION".into(), c.aws_region.clone()));
         }
-        // GCP — path (recommended) or inline JSON written to a temp file.
+        // GCP — path (recommended) or inline JSON written to a private temp file.
         if !c.gcp_sa_json.is_empty() {
             let path = if c.gcp_sa_json.trim_start().starts_with('{') {
-                let p = std::env::temp_dir().join("neurosploit-gcp-sa.json");
-                let _ = std::fs::write(&p, c.gcp_sa_json.as_bytes());
+                let p = private_temp_dir().join(format!("gcp-sa-{}.json", std::process::id()));
+                if crate::state::write_private(&p, c.gcp_sa_json.as_bytes()).is_ok() {
+                    TEMP_SECRETS.lock().unwrap_or_else(|e| e.into_inner()).push(TempSecretFile { path: p.clone() });
+                }
                 p.display().to_string()
             } else {
                 c.gcp_sa_json.clone()
@@ -504,6 +558,20 @@ impl Creds {
             "AUTHENTICATE FIRST: {} {} with {}={} and {}={}; capture the session cookie/token \
              from the response (success indicator: \"{}\") and reuse it on every subsequent request.",
             l.method, l.url, l.username_field, l.username, l.password_field, l.password, l.success
+        ))
+    }
+
+    /// [`Creds::login_instruction`] slotted: the prompt names `$VAULT:<id>` and
+    /// the password file, never the value.
+    pub fn login_instruction_slot(&self, vault: &mut crate::vault::Vault) -> Option<String> {
+        let l = self.login.as_ref()?;
+        let id = "login";
+        let _ = vault.register(id, &l.password);
+        Some(format!(
+            "AUTHENTICATE FIRST: {} {} with {}={} and {}=$VAULT:{id} (password file $NS_VAULT/{id}.password); \
+             capture the session cookie/token from the response (success indicator: \"{}\") and reuse it on \
+             every subsequent request.",
+            l.method, l.url, l.username_field, l.username, l.password_field, l.success
         ))
     }
 }
@@ -654,5 +722,67 @@ sample_values:
         assert_eq!(c.roles.len(), 1);
         assert_eq!(c.roles[0].name, "admin");
         assert!(!c.authz_matrix_ready(), "one identity, one tier → not ready");
+    }
+
+    fn fixture_creds() -> Creds {
+        Creds {
+            header: Some("Authorization: Bearer sk-live-1234567890".into()),
+            login: Some(Login {
+                url: "http://app/login".into(),
+                method: "POST".into(),
+                username_field: "uid".into(),
+                password_field: "password".into(),
+                username: "admin".into(),
+                password: "loginPass99secret".into(),
+                success: "Logout".into(),
+            }),
+            roles: vec![
+                Identity { name: "admin".into(), header: "Authorization: Bearer AAA111222333".into(), tier: "high".into(), ..Default::default() },
+                Identity { name: "user".into(), login_url: "http://app/login".into(), username: "alice".into(), password: "hunter2secret".into(), tier: "tenant".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn slot_prompts_name_files_never_values() {
+        let mut v = crate::vault::Vault::default();
+        let c = fixture_creds();
+        // apply_creds' shape: the top-level header registers as slot "auth".
+        v.register("auth", &c.auth_header().unwrap()).unwrap();
+        let mut prompt = String::new();
+        for r in &c.roles {
+            prompt.push_str(&r.describe_slot(&mut v));
+        }
+        prompt.push_str(&c.roles_instruction_slot(&mut v).unwrap());
+        prompt.push_str(&c.login_instruction_slot(&mut v).unwrap());
+        // The prompt names slots and files…
+        assert!(prompt.contains("$VAULT:"), "slot tokens present: {prompt}");
+        assert!(prompt.contains("$NS_VAULT/"), "slot files present: {prompt}");
+        // …and never a value.
+        for secret in ["sk-live-1234567890", "AAA111222333", "hunter2secret", "loginPass99secret"] {
+            assert!(!prompt.contains(secret), "the prompt leaked {secret}: {prompt}");
+        }
+        assert!(!prompt.contains("Bearer "), "no raw header in the prompt");
+        // The vault holds the values the files will carry.
+        assert_eq!(v.get("auth"), Some("Authorization: Bearer sk-live-1234567890"));
+        assert_eq!(v.get("admin"), Some("Authorization: Bearer AAA111222333"));
+        assert_eq!(v.get("user"), Some("hunter2secret"));
+        assert_eq!(v.get("login"), Some("loginPass99secret"));
+    }
+
+    #[test]
+    fn gcp_sa_temp_is_private_unique_and_dropped() {
+        let mut c = Creds::default();
+        c.cloud = Some(Cloud { gcp_sa_json: r#"{"type":"service_account","private_key":"x"}"#.into(), ..Default::default() });
+        let env = c.cloud_env();
+        let path = env.iter().find(|(k, _)| k == "GOOGLE_APPLICATION_CREDENTIALS").map(|(_, v)| v.clone()).expect("env pair");
+        let p = std::path::PathBuf::from(&path);
+        assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("gcp-sa-{}.json", std::process::id()), "uniquely named per pid");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600, "0600");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"type":"service_account","private_key":"x"}"#);
+        drop_temp_secrets();
+        assert!(!p.exists(), "removed on drop");
     }
 }

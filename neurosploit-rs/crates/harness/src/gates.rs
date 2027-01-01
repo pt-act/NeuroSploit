@@ -202,6 +202,7 @@ async fn get(client: &reqwest::Client, cfg: &crate::types::RunConfig, url: &reqw
     let mut req = client.get(url.clone());
     let mut request_headers = BTreeMap::new();
     if let Some(auth) = cfg.auth.as_deref().filter(|s| !s.trim().is_empty()) {
+        let auth = crate::vault::current().resolve(auth);
         if let Some((k, v)) = auth.split_once(':') {
             let (k, v) = (k.trim(), v.trim());
             if !k.is_empty() {
@@ -692,5 +693,104 @@ mod claim_port_tests {
     fn long_digit_runs_are_not_ports() {
         assert_eq!(claim_port("build:1796842667"), None);
         assert_eq!(claim_port("sha:9a6662cfd1b"), None);
+    }
+}
+
+/// SEC-008 wire discipline (TN-4 / FP-2): the gate client resolves the vault
+/// slot before it sends. The loopback mock must never see the slot token —
+/// and must see the real header the slot file carries.
+#[cfg(test)]
+mod sec008_wire_tests {
+    use super::*;
+    use crate::types::RunConfig;
+    use std::time::Duration;
+
+    const REAL: &str = "Authorization: Bearer sk-live-WIRE-778899";
+
+    /// Bounded accept loop (the Oct-2026 c9 wire discipline): exactly `n`
+    /// requests, each raw request head handed to the returned channel.
+    fn mock_wire(n: usize) -> (String, tokio::sync::mpsc::Receiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let Ok((mut sock, _)) = listener.accept() else { return };
+                use std::io::{Read, Write};
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let Ok(k) = sock.read(&mut buf) else { break };
+                    if k == 0 { break }
+                    head.extend_from_slice(&buf[..k]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") { break }
+                }
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                if tx.blocking_send(String::from_utf8_lossy(&head).to_string()).is_err() { return }
+            }
+        });
+        (format!("http://{addr}/api/me"), rx)
+    }
+
+    async fn head(rx: &mut tokio::sync::mpsc::Receiver<String>) -> String {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("no request reached the mock")
+            .expect("the mock channel closed")
+    }
+
+    #[tokio::test]
+    async fn tn4_the_gate_wire_resolves_the_slot_before_sending() {
+        let _g = crate::vault::test_guard();
+        crate::vault::reset();
+        let id = crate::vault::current().register("auth", REAL).unwrap();
+        let (url, mut rx) = mock_wire(2);
+
+        // Production green: get() resolves $VAULT:<id> → the real header lands.
+        let mut cfg = RunConfig::new(url.clone());
+        cfg.auth = Some(format!("{}{}", crate::vault::SLOT_PREFIX, id));
+        let u: reqwest::Url = url.parse().unwrap();
+        let ex = get(&client(&cfg), &cfg, &u).await;
+        assert!(ex.is_some(), "the gate must complete the exchange");
+        let sent = head(&mut rx).await;
+        assert!(sent.contains("Bearer sk-live-WIRE-778899"), "TN-4 must redden: the mock must receive the resolved header");
+        assert!(!sent.to_lowercase().contains("$vault"), "the slot token itself must never hit the wire");
+
+        // Red state (degraded composition = the mutation at the marker):
+        // without the resolve call the wire carries the slot token itself.
+        let token = cfg.auth.clone().unwrap();
+        let (k, v) = token.split_once(':').map(|(k, v)| (k.trim(), v.trim())).unwrap();
+        let degraded = client(&cfg).get(u).header(k, v).send().await;
+        assert!(degraded.is_ok(), "the degraded request must reach the mock");
+        let sent = head(&mut rx).await;
+        assert!(sent.to_lowercase().contains("$vault"), "the degraded wire carries the token — exactly what the mutation sends");
+    }
+
+    #[tokio::test]
+    async fn fp2_the_materialized_header_authenticates_the_wire() {
+        let _g = crate::vault::test_guard();
+        crate::vault::reset();
+        let run = std::env::temp_dir().join(format!("ns-sec008-wire-{}", std::process::id()));
+        std::fs::create_dir_all(&run).unwrap();
+        let (url, mut rx) = mock_wire(1);
+        let mut cfg = RunConfig::new(url.clone());
+        cfg.auth = Some(REAL.to_string());
+
+        // activate() slots the raw header and materializes the file the
+        // prompt names.
+        crate::vault::activate(&mut cfg, &run);
+        let token = cfg.auth.clone().unwrap();
+        assert!(token.starts_with(crate::vault::SLOT_PREFIX), "the raw header must be slotted");
+        let id = token.trim_start_matches(crate::vault::SLOT_PREFIX);
+        let file = run.join("slots").join(format!("{id}.header"));
+        let material = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(material.trim(), REAL, "FP-2 stays green: the slot file carries the real header");
+
+        // ... and the gate client delivers it — the agent can authenticate.
+        let u: reqwest::Url = url.parse().unwrap();
+        assert!(get(&client(&cfg), &cfg, &u).await.is_some());
+        let sent = head(&mut rx).await;
+        assert!(sent.contains("Bearer sk-live-WIRE-778899"), "FP-2 stays green: the wire carries the real header");
+        crate::vault::deactivate();
     }
 }

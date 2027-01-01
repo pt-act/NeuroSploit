@@ -31,12 +31,15 @@ fn file_name(agent: &str) -> String {
 }
 
 /// Record one agent's transcript (overwrites: the latest pass is the trace).
+/// The text is redacted at write time — a credential echoed into a trace is
+/// `$SECRET_n` on disk before the file exists — and the file is `0600`.
 pub fn record(workdir: Option<&str>, agent: &str, text: &str) {
     if text.trim().is_empty() {
         return;
     }
     if let Some(d) = dir(workdir) {
-        let _ = crate::state::write_atomic(&d.join(file_name(agent)), text.as_bytes());
+        let text = crate::vault::current().redact(text);
+        let _ = crate::state::write_atomic_mode(&d.join(file_name(agent)), text.as_bytes(), Some(0o600));
     }
 }
 

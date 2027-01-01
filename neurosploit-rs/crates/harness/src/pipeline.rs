@@ -407,7 +407,13 @@ pub(crate) fn operator_directives(cfg: &RunConfig) -> String {
     // Extra layer on top of scope.rs: it can only restrict, never authorize.
     s.push_str(&operator_constraints(cfg).prompt_block());
     if let Some(auth) = cfg.auth.as_deref().filter(|x| !x.trim().is_empty()) {
-        s.push_str(&format!("AUTHENTICATION — test as an authenticated user; send this with each request: {auth}\n"));
+        if let Some(id) = auth.strip_prefix(crate::vault::SLOT_PREFIX) {
+            // Slotted: the prompt names the slot and the file, never the value.
+            s.push_str(&format!(
+                "AUTHENTICATION — the header lives in $NS_VAULT/{id}.header (slot {auth}); read it and send it with each request\n"));
+        } else {
+            s.push_str(&format!("AUTHENTICATION — test as an authenticated user; send this with each request: {auth}\n"));
+        }
     }
     // Operator-supplied API collection (Postman/OpenAPI/HAR): inject the known
     // endpoints as surface to test directly. Parse errors are reported once at
@@ -1598,6 +1604,13 @@ struct VaultEntry {
 /// from the run dir. Best-effort: skips malformed lines. `_findings` reserved for
 /// future correlation. Deduped by account identity.
 fn collect_vault(path: &str, _findings: &[Finding]) -> Vec<VaultEntry> {
+    // Agent shells create this file with the default umask — repair the mode
+    // at collect time.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
     let mut out: Vec<VaultEntry> = Vec::new();
     if let Ok(txt) = std::fs::read_to_string(path) {
         for line in txt.lines() {
@@ -5963,7 +5976,7 @@ async fn finish(cfg: RunConfig, _lib: &Library, pool: &ModelPool, recon: String,
             }
         }
         if !vault.is_empty() {
-            if let Ok(j) = serde_json::to_string_pretty(&vault) { let _ = std::fs::write(&path, j); }
+            if let Ok(j) = serde_json::to_string_pretty(&vault) { let _ = crate::state::write_private(std::path::Path::new(&path), j.as_bytes()); }
             let _ = tx.send(format!(
                 "notify: 🔐 vault: {} test account(s) saved → {} — DELETE these after the engagement",
                 vault.len(), path)).await;
@@ -6747,14 +6760,20 @@ fn persist(cfg: &RunConfig, recon: &str, transcript: &str, findings: &[Finding])
     if std::fs::create_dir_all(&dir).is_err() {
         return vec![];
     }
+    // Narrative artifacts persist whatever the agents echoed — redact at
+    // write (the values registered now + the shipped pattern regexes).
+    // findings.json stays raw by design: it is the re-test substrate
+    // (report.rs keeps the raw values for re-testing), compensated by 0600.
+    let recon = crate::vault::current().redact(recon);
+    let transcript = crate::vault::current().redact(transcript);
     let mut written = Vec::new();
     let mut put = |name: &str, content: String| {
         let p = dir.join(name);
-        if std::fs::write(&p, content).is_ok() {
+        if crate::state::write_private(&p, content.as_bytes()).is_ok() {
             written.push(p.display().to_string());
         }
     };
-    put("recon.json", recon.to_string());
+    put("recon.json", recon.clone());
     put("recon.md", format!("# Recon — {}\n\n```json\n{}\n```\n", cfg.target, recon));
     if !transcript.is_empty() {
         put("exploitation.md", format!("# Agent transcript — {}\n\n{}", cfg.target, transcript));
@@ -11772,5 +11791,205 @@ mod sec024_grant_tests {
         let run_only = cfg(serde_json::json!({"workdir": "/runs/r1"}));
         assert_eq!(resolve_vault_dir(&run_only, ""), "/runs/r1");
         assert_eq!(resolve_vault_dir(&plain, ""), ".");
+    }
+}
+
+/// SEC-008 (C2/C4): the prompt-side and artifact-side halves of the vault-slot
+/// protocol. Prompts name slots and files, never values; narrative artifacts
+/// are redacted at write; findings.json stays raw for re-testing.
+#[cfg(test)]
+mod sec008_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ns-sec008-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp fixture dir");
+        d
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Panic-safe env teardown for the off-flag tests.
+    struct UnsetOff;
+    impl Drop for UnsetOff {
+        fn drop(&mut self) { std::env::remove_var("NEUROSPLOIT_VAULT"); }
+    }
+
+    fn fixture_creds() -> crate::creds::Creds {
+        use crate::creds::{Creds, Identity, Login};
+        let mut c = Creds::default();
+        c.header = Some("Authorization: Bearer sk-live-1234567890".into());
+        c.login = Some(Login {
+            url: "http://app/login".into(),
+            method: "POST".into(),
+            username_field: "uid".into(),
+            password_field: "password".into(),
+            username: "admin".into(),
+            password: "loginPass99secret".into(),
+            success: "Logout".into(),
+        });
+        c.roles = vec![
+            Identity {
+                name: "admin".into(),
+                header: "Authorization: Bearer AAA111222333".into(),
+                tier: "high".into(),
+                ..Default::default()
+            },
+            Identity {
+                name: "user".into(),
+                login_url: "http://app/login".into(),
+                username: "alice".into(),
+                password: "hunter2secret".into(),
+                tier: "tenant".into(),
+                ..Default::default()
+            },
+        ];
+        c
+    }
+
+    /// Acceptance: operator_directives + the slotted role/login folds name the
+    /// slots and the files — never `Bearer `, never `eyJ`, never a password.
+    #[test]
+    fn sec008_prompt_snapshot_names_slots_and_files_never_values() {
+        let _g = crate::vault::test_guard();
+        crate::vault::reset();
+        let c = fixture_creds();
+        // apply_creds' shape: the raw header goes behind the "auth" slot and
+        // the folds are rendered through the slotted describers.
+        let mut v = crate::vault::current();
+        let id = v.register("auth", &c.auth_header().unwrap()).unwrap();
+        let ri = c.roles_instruction_slot(&mut v);
+        let li = c.login_instruction_slot(&mut v);
+        drop(v);
+        let mut cfg = RunConfig::new("https://app.example.com/");
+        cfg.auth = Some(format!("{}{}", crate::vault::SLOT_PREFIX, id));
+        cfg.instructions = Some(format!("{}\n{}", ri.unwrap(), li.unwrap()));
+        let s = operator_directives(&cfg);
+        for value in ["sk-live-1234567890", "AAA111222333", "loginPass99secret", "hunter2secret"] {
+            assert!(!s.contains(value), "prompt-snapshot: the value {value} must not reach the prompt");
+        }
+        assert!(!s.contains("Bearer "), "prompt-snapshot: no raw header material");
+        assert!(!s.contains("eyJ"), "prompt-snapshot: no JWT material");
+        assert!(s.contains("$VAULT:"), "the prompt names the slot");
+        assert!(s.contains("$NS_VAULT"), "the prompt names the file");
+        crate::vault::reset();
+    }
+
+    /// FP-1: an anonymous run never activates anything — the prompt is
+    /// byte-identical and carries no vault tokens.
+    #[test]
+    fn sec008_fp1_anonymous_prompts_are_byte_identical() {
+        let _g = crate::vault::test_guard();
+        crate::vault::reset();
+        let mut cfg = RunConfig::new("https://app.example.com/");
+        let before = operator_directives(&cfg);
+        let run = tmp("fp1-anon");
+        crate::vault::activate(&mut cfg, &run);
+        let after = operator_directives(&cfg);
+        assert_eq!(before, after, "FP-1 stays green: an anonymous prompt is byte-identical");
+        assert!(!before.contains("AUTHENTICATION"), "no auth line without credentials");
+        assert!(!before.contains("$VAULT"), "no slot tokens without slots");
+        assert!(!before.contains("$NS_VAULT"), "no slot files without slots");
+        assert!(!run.join("slots.json").exists(), "FP-1: no slots.json");
+        assert!(!run.join("slots").exists(), "FP-1: no slots dir");
+        assert!(std::env::var_os("NS_VAULT").is_none(), "FP-1: NS_VAULT is never exported");
+        crate::vault::reset();
+    }
+
+    /// FP-7: `NEUROSPLOIT_VAULT=off` disables slotting only — today's raw
+    /// header prompt is unchanged, and no slots artifacts appear.
+    #[test]
+    fn sec008_fp7_off_keeps_todays_raw_header_prompt() {
+        let _g = crate::vault::test_guard();
+        crate::vault::reset();
+        let _guard = UnsetOff;
+        std::env::set_var("NEUROSPLOIT_VAULT", "off");
+        let mut cfg = RunConfig::new("https://app.example.com/");
+        cfg.auth = Some("Authorization: Bearer sk-live-OFF-554433".into());
+        let run = tmp("fp7-off");
+        crate::vault::activate(&mut cfg, &run);
+        assert_eq!(cfg.auth.clone().unwrap(), "Authorization: Bearer sk-live-OFF-554433", "FP-7: off leaves cfg.auth raw");
+        let s = operator_directives(&cfg);
+        assert!(
+            s.contains("send this with each request: Authorization: Bearer sk-live-OFF-554433"),
+            "FP-7 stays green: today's raw-header prompt, unchanged"
+        );
+        assert!(!run.join("slots.json").exists(), "no slots.json in off mode");
+        assert!(!run.join("slots").exists(), "no slots dir in off mode");
+    }
+
+    /// FP-3 + acceptance: findings.json stays raw (the re-test substrate),
+    /// the narrative artifacts are redacted at write, every file is private.
+    #[test]
+    fn sec008_fp3_findings_stay_raw_while_narratives_redact() {
+        let _g = crate::vault::test_guard();
+        crate::vault::reset();
+        let planted = "sk-live-RAWRETEST-9911";
+        let secret = format!("Authorization: Bearer {planted}");
+        crate::vault::current().register("auth", &secret).unwrap();
+        let run = tmp("fp3-persist");
+        let mut cfg = RunConfig::new("https://app.example.com/");
+        cfg.workdir = Some(run.display().to_string());
+        let finding = Finding {
+            id: "f1".into(),
+            agent: "tester".into(),
+            title: "Leaked API key".into(),
+            severity: "high".into(),
+            endpoint: "https://app.example.com/api/me".into(),
+            payload: format!("curl -H '{secret}' https://app.example.com/api/me"),
+            ..Default::default()
+        };
+        let recon = format!("{{\"probe\":\"{secret}\"}}");
+        let transcript = format!("sent {secret} and got 200");
+        let written = persist(&cfg, &recon, &transcript, &[finding]);
+        assert!(!written.is_empty(), "persist must write the run artifacts");
+        // Raw by design: PoC retest replays the recorded header from here.
+        let fj = std::fs::read_to_string(run.join("findings.json")).unwrap();
+        assert!(fj.contains(&secret), "FP-3 stays green: findings.json keeps the raw recorded header");
+        for name in ["recon.json", "recon.md", "exploitation.md"] {
+            let body = std::fs::read_to_string(run.join(name)).unwrap();
+            assert!(!body.contains(planted), "{name} must not contain the planted value");
+        }
+        // The trace sink redacts at write too, and records the replacement.
+        crate::traces::record(Some(run.to_str().unwrap()), "tester", &format!("used {secret}"));
+        let trace = run.join("traces").join("tester.md");
+        let body = std::fs::read_to_string(&trace).unwrap();
+        assert!(!body.contains(planted), "traces must not contain the planted value");
+        assert!(body.contains("$SECRET_"), "the trace records the replacement, not the value");
+        for p in [
+            run.join("findings.json"),
+            run.join("recon.json"),
+            run.join("recon.md"),
+            run.join("exploitation.md"),
+            trace.clone(),
+        ] {
+            assert_eq!(mode_of(&p), 0o600, "{} must be 0600", p.display());
+        }
+        crate::vault::reset();
+    }
+
+    /// C5: the agent-written vault.jsonl keeps its content but its mode is
+    /// repaired to 0600 at collect time (agent shells use the default umask).
+    #[test]
+    fn sec008_collect_repairs_vault_jsonl_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = tmp("collect-repair");
+        let jsonl = run.join("vault.jsonl");
+        let entry = serde_json::json!({
+            "account": "alice", "secret": "s3cr3t-agent-made",
+            "role": "user", "endpoint": "https://app.example.com/register",
+            "how": "the registration flow", "auth_flow": ""
+        });
+        std::fs::write(&jsonl, format!("{entry}\n")).unwrap();
+        std::fs::set_permissions(&jsonl, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let vault = collect_vault(jsonl.to_str().unwrap(), &[]);
+        assert_eq!(vault.len(), 1, "the entry still parses");
+        assert_eq!(vault[0].account, "alice");
+        assert_eq!(vault[0].secret, "s3cr3t-agent-made");
+        assert_eq!(mode_of(&jsonl), 0o600, "vault.jsonl is repaired to 0600 at collect");
     }
 }

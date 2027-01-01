@@ -410,7 +410,7 @@ fn salt() -> &'static str {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(&path, &fresh);
+        let _ = crate::state::write_private(&path, fresh.as_bytes());
         fresh
     })
 }
