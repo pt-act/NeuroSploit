@@ -86,6 +86,7 @@ pub fn gate_trips(findings: &[Finding], threshold: &str) -> bool {
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .no_proxy()
         .build()
         .unwrap_or_default()
 }

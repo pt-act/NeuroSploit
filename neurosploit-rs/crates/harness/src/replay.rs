@@ -102,7 +102,7 @@ pub struct ReplayEngine {
 
 impl ReplayEngine {
     pub fn new(policy: ScopePolicy) -> Self {
-        ReplayEngine { client: crate::probe::http_client(), policy, pace: Duration::from_millis(350) }
+        ReplayEngine { client: crate::probe::no_redirect_client(), policy, pace: Duration::from_millis(350) }
     }
 
     pub fn with_pace(mut self, pace: Duration) -> Self {
@@ -607,5 +607,113 @@ mod effect_tests {
         for l in [EffectLayer::Request, EffectLayer::Application, EffectLayer::External] {
             assert!(!report.observed(l), "{l:?} must not be reported as observed when nothing was sent");
         }
+    }
+}
+
+#[cfg(test)]
+mod sec010_c7_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    async fn mock(resp: String, hits: Option<Arc<AtomicUsize>>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                if let Some(c) = &hits {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut buf = [0u8; 8192];
+                let mut got = Vec::new();
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut s, &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            got.extend_from_slice(&buf[..n]);
+                            if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+            }
+        });
+        (addr, h)
+    }
+
+    fn policy_allowing_loopback() -> ScopePolicy {
+        let mut p = ScopePolicy::for_target("http://127.0.0.1/");
+        p.hard = vec![crate::scope::Pattern::Host("127.0.0.1".into())];
+        p.soft.max_requests_per_minute = 0;
+        p
+    }
+
+    /// FN-12 behavioral: even when the redirect target is IN scope, the replay
+    /// client must treat a 3xx as data — policy `hard: [Host("127.0.0.1")]`
+    /// covers both ports, so only the `Policy::none()` client can be what keeps
+    /// B unfetched.
+    #[tokio::test]
+    async fn fn12_the_replay_client_never_follows_a_redirect() {
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let body_b = "<html><title>SECRET-BODY</title></html>";
+        let resp_b = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body_b.len(),
+            body_b
+        );
+        let (b_addr, bh) = mock(resp_b, Some(hits_b.clone())).await;
+        let resp_a = format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://{b_addr}/secret\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        let (a_addr, ah) = mock(resp_a, None).await;
+        let engine = ReplayEngine::new(policy_allowing_loopback());
+        let url = format!("http://{a_addr}/r");
+        let ex = engine.send(&ReqSpec::get(&url)).await.expect("the initial request is in scope");
+        ah.abort();
+        bh.abort();
+        assert_eq!(ex.status, 302, "the 3xx must be returned as data, not chased");
+        assert_eq!(ex.url, url);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0, "the no-redirect client must not fetch the redirect target");
+    }
+
+    /// FN-12 marker pair: `ReplayEngine::new` pins the no-redirect client
+    /// exactly once; the fixture mutation reverts it to the following client.
+    #[test]
+    fn fn12_replay_new_pins_the_no_redirect_client() {
+        let src = include_str!("replay.rs");
+        let head = format!("pub fn new(policy: Scope{})", "Policy");
+        let i = src.find(&head).expect("new() head present");
+        let rest = &src[i + head.len()..];
+        let end = rest.find("\npub fn ").unwrap_or(rest.len());
+        let slice = &rest[..end];
+        let m = format!("probe::no_redirect_{}()", "client");
+        assert_eq!(slice.split(&m).count() - 1, 1, "new() must pin the no-redirect client exactly once");
+        let mutated = slice.replace(&m, "crate::probe::http_client()");
+        assert_eq!(mutated.split(&m).count() - 1, 0, "mutation must remove the marker");
+        assert_ne!(mutated, slice);
+    }
+
+    /// FP-6: ordinary in-scope replays still record a full exchange.
+    #[tokio::test]
+    async fn fp6_an_in_scope_replay_still_records_the_exchange() {
+        let body = "<html><title>OK-BODY</title></html>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (addr, h) = mock(resp, None).await;
+        let engine = ReplayEngine::new(policy_allowing_loopback());
+        let url = format!("http://{addr}/ok");
+        let ex = engine.send(&ReqSpec::get(&url)).await.expect("in-scope GET replays");
+        h.abort();
+        assert_eq!(ex.status, 200);
+        assert!(ex.body.contains("OK-BODY"), "body: {}", ex.body);
+        assert_eq!(ex.method, "GET");
+        assert_eq!(ex.url, url);
+        assert_eq!(ex.provenance, "wire:replay");
     }
 }

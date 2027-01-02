@@ -288,6 +288,11 @@ struct Session {
     oob_http: Option<String>,
     oob_dns: Option<String>,
     sms: Option<String>,
+    /// Intercepting-proxy route and execution-boundary pair, also handed down
+    /// from the launcher with the grant (see [`SessionAuth`]).
+    intercept: Option<String>,
+    execution_mode: harness::types::ExecutionMode,
+    accept_unfenced: bool,
     models: Vec<String>,
     subscription: bool,
     mcp: bool,
@@ -360,6 +365,9 @@ impl Default for Session {
             oob_http: None,
             oob_dns: None,
             sms: None,
+            intercept: None,
+            execution_mode: Default::default(),
+            accept_unfenced: false,
             models: vec!["anthropic:claude-opus-4-8".into()],
             subscription: harness::installed_cli_backends().contains(&"claude"),
             mcp: false,
@@ -492,6 +500,11 @@ pub struct SessionAuth {
     pub oob_http: Option<String>,
     pub oob_dns: Option<String>,
     pub sms: Option<String>,
+    /// Intercept route and execution boundary (SEC-010) — passed in like the
+    /// grant, for the same reason: neither is settable from inside the session.
+    pub intercept: Option<String>,
+    pub execution_mode: harness::types::ExecutionMode,
+    pub accept_unfenced: bool,
 }
 
 /// Load a scope file fail-closed — the single load path behind every
@@ -574,6 +587,9 @@ pub async fn repl(base: &Path, auth: SessionAuth) -> anyhow::Result<()> {
     s.oob_http = auth.oob_http.clone();
     s.oob_dns = auth.oob_dns.clone();
     s.sms = auth.sms.clone();
+    s.intercept = auth.intercept.clone();
+    s.execution_mode = auth.execution_mode;
+    s.accept_unfenced = auth.accept_unfenced;
     if let Some(t) = &s.transport {
         println!("  \x1b[2m🔌 egress: {t}\x1b[0m");
     }
@@ -1940,6 +1956,15 @@ fn set_key(prov: &str, key: &str, s: &mut Session) {
     }
 }
 
+/// Apply the launcher's intercept route and execution-boundary pair (SEC-010)
+/// onto a RunConfig. Both travel with the session grant, so every run a session
+/// starts carries the boundary its launcher validated.
+fn apply_session_net_cfg(cfg: &mut RunConfig, s: &Session) {
+    cfg.intercept = s.intercept.clone();
+    cfg.execution_mode = s.execution_mode;
+    cfg.accept_unfenced = s.accept_unfenced;
+}
+
 /// Apply the session's compliance + reasoning-budget settings onto a RunConfig,
 /// mirroring the CLI's `--compliance` / `--budget` / `--token-limit`. No mode and
 /// no token limit leaves the default (unlimited) budget untouched.
@@ -2006,6 +2031,7 @@ async fn run(base: &Path, s: &Session, history: &mut Vec<RunRecord>) {
     cfg.auth = s.auth.clone();
     cfg.sandbox = s.sandbox.clone();
     cfg.pinned = s.pinned.clone();
+    apply_session_net_cfg(&mut cfg, s);
     apply_session_budget(&mut cfg, s);
     // Multiple /auth identities → prepend the access-control (IDOR/BOLA/BFLA) directive.
     if let Some(rd) = roles_directive(&s.roles) {
@@ -2114,6 +2140,7 @@ async fn start_background(base: &Path, s: &Session, reader: &mut Reader,
     cfg.auth = s.auth.clone();
     cfg.sandbox = s.sandbox.clone();
     cfg.pinned = s.pinned.clone();
+    apply_session_net_cfg(&mut cfg, s);
     apply_session_budget(&mut cfg, s);
     if matches!(mode_e, crate::Mode::Grey) { cfg.repo = s.repo.clone(); }
     cfg.api_collection = s.collection.clone();
@@ -3998,5 +4025,37 @@ mod sec023_tests {
         assert!(apply_scope_file(&mut s, &dir.join("no-such.yaml").display().to_string()).is_err());
         assert!(!s.scope_pinned);
         assert_eq!(s.policy.summary(), before);
+    }
+}
+
+#[cfg(test)]
+mod sec010_tests {
+    use super::*;
+
+    // SEC-010 C2: the REPL foreground (run) and background (start_background)
+    // cfg builders both route through apply_session_net_cfg — the launcher's
+    // intercept route, execution mode and acknowledgement reach every
+    // RunConfig a session starts.
+    #[test]
+    fn apply_session_net_cfg_threads_intercept_mode_ack() {
+        let mut s = Session::default();
+        s.intercept = Some("burp".into());
+        s.execution_mode = harness::types::ExecutionMode::Yolo;
+        s.accept_unfenced = true;
+        let mut cfg = RunConfig::new("https://t.example");
+        assert_eq!(cfg.execution_mode, harness::types::ExecutionMode::Scoped);
+        assert!(!cfg.accept_unfenced);
+        apply_session_net_cfg(&mut cfg, &s);
+        assert_eq!(cfg.execution_mode, harness::types::ExecutionMode::Yolo);
+        assert!(cfg.accept_unfenced);
+        assert_eq!(cfg.intercept.as_deref(), Some("burp"));
+
+        // A flagless session threads the fenced defaults onto a fresh run.
+        let s = Session::default();
+        let mut cfg = RunConfig::new("https://t.example");
+        apply_session_net_cfg(&mut cfg, &s);
+        assert_eq!(cfg.execution_mode, harness::types::ExecutionMode::Scoped);
+        assert!(!cfg.accept_unfenced);
+        assert_eq!(cfg.intercept, None);
     }
 }

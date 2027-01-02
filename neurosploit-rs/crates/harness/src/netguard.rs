@@ -162,24 +162,36 @@ impl RebindGuard {
         Self::default()
     }
 
-    /// Check a fresh resolution of `host`. Returns Err on a rebind or on a
-    /// name that resolves (now or ever) to a private address.
-    pub fn check(&mut self, host: &str) -> Result<Vec<IpAddr>, String> {
-        let now = resolve(host);
+    /// Check a fresh resolution of `host` with an injected resolver. Returns
+    /// Err on a rebind or on a name that resolves (now or ever) to a private
+    /// address. Keyed by the NORMALIZED host, so `APP.Example.COM` and
+    /// `app.example.com` share one rebind record.
+    pub fn check_with<F>(&mut self, host: &str, resolve: F, allow_private_name: bool) -> Result<Vec<IpAddr>, String>
+    where
+        F: Fn(&str) -> Vec<IpAddr>,
+    {
+        let key = normalize_host(host);
+        // A literal IP is the scope layer's decision (a legit internal
+        // engagement uses 10.x literals) — the rebind guard does not second-
+        // guess it, and a literal never re-resolves.
+        if let Some(ip) = parse_ip_any(&key) {
+            return Ok(vec![ip]);
+        }
+        let now = resolve(&key);
         if now.is_empty() {
-            return Err(format!("{host} does not resolve — refusing rather than guessing"));
+            return Err(format!("{key} does not resolve — refusing rather than guessing"));
         }
         // A public-looking name that resolves to an internal address is the
-        // SSRF pivot; refuse unless the host itself is an internal literal the
-        // scope explicitly authorized (that check is the scope layer's job).
-        if let Some(bad) = now.iter().find(|ip| is_private(ip)) {
-            if parse_ip_any(&normalize_host(host)).is_none() {
-                return Err(format!("{host} resolves to a private address ({bad}) — possible SSRF/rebinding"));
+        // SSRF pivot; refuse unless the scope layer explicitly named the host
+        // (exact hard entry — see `ScopePolicy::explicitly_hard_host`).
+        if !allow_private_name {
+            if let Some(bad) = now.iter().find(|ip| is_private(ip)) {
+                return Err(format!("{key} resolves to a private address ({bad}) — possible SSRF/rebinding"));
             }
         }
-        match self.first.get(host) {
+        match self.first.get(&key) {
             None => {
-                self.first.insert(host.to_string(), now.clone());
+                self.first.insert(key, now.clone());
                 Ok(now)
             }
             Some(seen) => {
@@ -187,12 +199,37 @@ impl RebindGuard {
                 // resolution, and it is private. Public CDNs legitimately
                 // rotate public IPs, so only a *new private* address trips it.
                 if let Some(added) = now.iter().find(|ip| !seen.contains(ip) && is_private(ip)) {
-                    return Err(format!("{host} re-resolved to a new private address ({added}) — DNS rebinding refused"));
+                    return Err(format!("{key} re-resolved to a new private address ({added}) — DNS rebinding refused"));
                 }
                 Ok(now)
             }
         }
     }
+
+    /// Check a fresh resolution of `host`. Returns Err on a rebind or on a
+    /// name that resolves (now or ever) to a private address.
+    pub fn check(&mut self, host: &str) -> Result<Vec<IpAddr>, String> {
+        self.check_with(host, resolve, false)
+    }
+}
+
+/// Pin `host` to the exact addresses a connection may dial.
+///
+/// Stateless per call (SEC-011 boundary): the caller supplies the run's
+/// [`RebindGuard`] so rebind history lives with the run, never in a global.
+/// Strict default wrapper: refuses private-resolving names.
+pub fn pin(host: &str, guard: &mut RebindGuard) -> Result<Vec<IpAddr>, String> {
+    pin_with(host, guard, false, resolve)
+}
+
+/// As [`pin`], with the hard-scoped-allow seam: `allow_private_name` permits a
+/// name that resolves privately when the operator explicitly hard-scoped that
+/// exact host (rebind tracking still applies).
+pub fn pin_with<F>(host: &str, guard: &mut RebindGuard, allow_private_name: bool, resolve: F) -> Result<Vec<IpAddr>, String>
+where
+    F: Fn(&str) -> Vec<IpAddr>,
+{
+    guard.check_with(host, resolve, allow_private_name)
 }
 
 /// Validate a redirect target before following it.
@@ -204,7 +241,7 @@ pub fn redirect_allowed<F>(from_url: &str, location: &str, in_scope: F) -> Resul
 where
     F: Fn(&str) -> bool,
 {
-    let target = resolve_relative(from_url, location);
+    let target = resolve_relative(from_url, location)?;
     let host = normalize_host(&crate::scope::host_of(&target));
     if host.is_empty() {
         return Err("redirect has no host".into());
@@ -216,21 +253,14 @@ where
     }
 }
 
-/// Resolve a possibly-relative Location against the request URL.
-fn resolve_relative(base: &str, location: &str) -> String {
-    let loc = location.trim();
-    if loc.contains("://") {
-        return loc.to_string();
-    }
-    let scheme_host = base.split_once("://").map(|(s, rest)| {
-        let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        format!("{s}://{host}")
-    }).unwrap_or_else(|| base.to_string());
-    if loc.starts_with('/') {
-        format!("{scheme_host}{loc}")
-    } else {
-        format!("{scheme_host}/{loc}")
-    }
+/// Resolve a possibly-relative Location against the request URL, RFC 3986
+/// semantics (protocol-relative `//evil.test/z` gets the Location's authority,
+/// not the base's; relative segments resolve path-relative).
+fn resolve_relative(base: &str, location: &str) -> Result<String, String> {
+    reqwest::Url::parse(base)
+        .and_then(|b| b.join(location.trim()))
+        .map(|u| u.to_string())
+        .map_err(|_| "redirect location cannot be resolved".to_string())
 }
 
 #[cfg(test)]
@@ -297,5 +327,96 @@ mod tests {
         assert!(g.check("127.0.0.1").is_ok());
         // A public literal resolves to itself.
         assert!(g.check("8.8.8.8").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod sec010_tests {
+    use super::*;
+
+    // FN-8 — naive string-concat resolve_relative is a regression that must
+    // turn this red: `//evil.test/z` would become `https://a.test//evil.test/z`
+    // and pass a prefix closure; RFC joining hands the Location its authority.
+    #[test]
+    fn fn8_protocol_relative_location_takes_the_locations_authority() {
+        let in_scope = |u: &str| u.starts_with("https://a.test");
+        assert!(redirect_allowed("https://a.test/x/y", "//evil.test/z", in_scope).is_err());
+    }
+
+    #[test]
+    fn fn8_relative_segments_resolve_path_relative() {
+        let in_scope = |u: &str| u.starts_with("https://a.test");
+        assert_eq!(
+            redirect_allowed("https://a.test/x/y", "../z", in_scope),
+            Ok("https://a.test/z".to_string())
+        );
+    }
+
+    #[test]
+    fn fn8_bad_base_or_location_is_refused() {
+        let in_scope: fn(&str) -> bool = |_| true;
+        assert!(redirect_allowed("not a url", "../z", in_scope).is_err());
+        assert!(redirect_allowed("https://a.test/", "http://", in_scope).is_err());
+    }
+
+    #[test]
+    fn fn8_marker_pair_on_resolve_relative() {
+        let src = include_str!("netguard.rs");
+        // Assembled so the test's own source never self-matches the marker.
+        let marker = format!("b.{}(location.trim())", "join");
+        assert_eq!(src.split(&marker).count() - 1, 1, "RFC-join marker exactly once");
+        let mutated = src.replace(&marker, "format!(\"{scheme_host}{loc}\")");
+        assert_eq!(mutated.split(&marker).count() - 1, 0, "fixture mutation removes the marker");
+        let neighbor = format!("pub fn redirect_{}", "allowed");
+        assert_eq!(src.split(&neighbor).count() - 1, 1, "neighbor marker stable");
+        assert_eq!(mutated.split(&neighbor).count() - 1, 1);
+    }
+
+    // C4 — the rebind key is the normalized host: case variants share one
+    // record, so a case-flip cannot launder a rebind past the guard.
+    #[test]
+    fn case_variants_of_a_name_share_one_rebind_key() {
+        let mut g = RebindGuard::new();
+        let first = |_h: &str| vec!["93.184.216.34".parse::<IpAddr>().unwrap()];
+        assert!(g.check_with("app.example.com", first, true).is_ok());
+        let rebound = |_h: &str| {
+            vec!["93.184.216.34".parse::<IpAddr>().unwrap(), "10.0.0.9".parse::<IpAddr>().unwrap()]
+        };
+        let r = g.check_with("APP.Example.COM", rebound, true);
+        assert!(r.is_err(), "case variant must share the rebind record: {r:?}");
+        assert!(r.unwrap_err().contains("re-resolved to a new private address"));
+    }
+
+    // FP-4 (netguard half) — public rotation is fine; a NEW private address on
+    // a re-resolve is the rebind, caught even for a hard-scoped host.
+    #[test]
+    fn fp4_public_rotation_allowed_and_new_private_rebind_refused() {
+        let mut g = RebindGuard::new();
+        let a = |_h: &str| vec!["93.184.216.34".parse::<IpAddr>().unwrap()];
+        let b = |_h: &str| vec!["93.184.216.35".parse::<IpAddr>().unwrap()];
+        assert!(pin_with("cdn.test", &mut g, false, a).is_ok());
+        assert!(pin_with("cdn.test", &mut g, false, b).is_ok(), "public IP rotation must stay admitted");
+
+        let mut g2 = RebindGuard::new();
+        let first = |_h: &str| vec!["93.184.216.34".parse::<IpAddr>().unwrap()];
+        let mixed = |_h: &str| {
+            vec!["93.184.216.34".parse::<IpAddr>().unwrap(), "10.0.0.9".parse::<IpAddr>().unwrap()]
+        };
+        assert!(pin_with("hard.test", &mut g2, true, first).is_ok());
+        let r = pin_with("hard.test", &mut g2, true, mixed);
+        assert!(r.is_err(), "a new private address on re-resolve is a rebind");
+        assert!(r.unwrap_err().contains("DNS rebinding refused"));
+    }
+
+    #[test]
+    fn fp4_private_name_refusal_and_literal_passthrough() {
+        let mut g = RebindGuard::new();
+        let internal = |_h: &str| vec!["10.0.0.5".parse::<IpAddr>().unwrap()];
+        let r = pin_with("internal.test", &mut g, false, internal.clone());
+        assert!(r.is_err() && r.unwrap_err().contains("private address"), "private resolution refused by default");
+        assert!(pin_with("internal.test", &mut g, true, internal).is_ok(), "exact hard-scope allow admits it");
+        let mut g2 = RebindGuard::new();
+        assert_eq!(pin_with("10.0.0.5", &mut g2, false, |_| vec![]), Ok(vec!["10.0.0.5".parse::<IpAddr>().unwrap()]));
+        assert_eq!(pin("2130706433", &mut g2), Ok(vec!["127.0.0.1".parse::<IpAddr>().unwrap()]), "literal short-circuit, normalized");
     }
 }

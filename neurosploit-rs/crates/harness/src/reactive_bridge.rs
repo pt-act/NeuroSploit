@@ -513,6 +513,10 @@ pub async fn run_reactive(
         Ok(d) => d,
         Err(code) => return crate::pipeline::aborted_with(&cfg, Some(code)),
     };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return crate::pipeline::aborted_with(&cfg, Some(e)),
+    };
     let cancel = pool.cancel_handle();
     let _ = tx.send("[reactive] starting event-driven engine".into()).await;
 

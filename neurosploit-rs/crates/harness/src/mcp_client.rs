@@ -192,7 +192,7 @@ pub struct McpHttp {
 impl McpHttp {
     pub fn new(url: &str, headers: Vec<(String, String)>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap_or_default(),
             url: url.trim().to_string(),
             headers,
             session_id: None,

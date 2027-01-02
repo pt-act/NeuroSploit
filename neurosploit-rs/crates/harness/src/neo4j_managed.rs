@@ -166,7 +166,7 @@ async fn container_state(rt: Runtime, name: &str) -> State {
 }
 
 async fn http_ready(c: &ManagedConfig) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() else { return false };
+    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).no_proxy().build() else { return false };
     matches!(client.get(c.http_uri()).send().await, Ok(r) if r.status().is_success())
 }
 

@@ -206,7 +206,7 @@ impl Collaborator {
 
     /// Pull from a remote interaction server.
     async fn poll_remote(&self, poll_url: &str) -> anyhow::Result<usize> {
-        let body = reqwest::Client::new()
+        let body = reqwest::Client::builder().no_proxy().build().unwrap_or_default()
             .get(poll_url)
             .timeout(Duration::from_secs(10))
             .send()
@@ -245,7 +245,7 @@ impl Collaborator {
                 self.domain
             )),
             Provider::Remote { poll_url } => {
-                match reqwest::Client::new().get(poll_url).timeout(Duration::from_secs(8)).send().await {
+                match reqwest::Client::builder().no_proxy().build().unwrap_or_default().get(poll_url).timeout(Duration::from_secs(8)).send().await {
                     Ok(r) if r.status().is_success() => Ok(format!("remote OOB server reachable ({poll_url})")),
                     Ok(r) => Err(format!("OOB server answered {} — callbacks would be missed", r.status())),
                     Err(e) => Err(format!("OOB server unreachable: {e}")),

@@ -242,6 +242,13 @@ struct Cli {
     /// Disable OPSEC evasion and keep the scan header (same as NEUROSPLOIT_NO_EVASION=1).
     #[arg(long = "no-evasion", global = true)]
     no_evasion: bool,
+    /// Execution boundary: scoped (default), isolated (deferred to v4.6) or
+    /// yolo (legacy unfenced — requires --accept-unfenced).
+    #[arg(long = "execution-mode", global = true)]
+    execution_mode: Option<String>,
+    /// Acknowledge that a yolo run leaves the scope fence off.
+    #[arg(long = "accept-unfenced", global = true)]
+    accept_unfenced: bool,
     /// Do not auto-use an already-present Kali sandbox (same as NEUROSPLOIT_NO_SANDBOX=1).
     #[arg(long = "no-sandbox", global = true)]
     no_sandbox: bool,
@@ -1214,6 +1221,19 @@ fn skip_gates(cli: &Cli) -> bool {
     cli.no_gates || std::env::var_os("NEUROSPLOIT_NO_GATES").is_some()
 }
 
+/// Thread the launch-side execution-boundary settings (SEC-010) onto a run:
+/// the intercept route plus the already-validated execution-mode pair.
+fn apply_cli_exec_cfg(
+    cfg: &mut RunConfig,
+    cli: &Cli,
+    execution_mode: harness::types::ExecutionMode,
+    accept_unfenced: bool,
+) {
+    cfg.intercept = cli.intercept.clone();
+    cfg.execution_mode = execution_mode;
+    cfg.accept_unfenced = accept_unfenced;
+}
+
 async fn fetch_agents(url: &str, cache: &Path) -> anyhow::Result<()> {
     let bytes = harness::fetch_bytes(url, 120).await?;
     std::fs::create_dir_all(cache)?;
@@ -1381,6 +1401,13 @@ async fn main() -> anyhow::Result<()> {
     // and it rejects a typo at launch instead of running the default silently.
     let _ = validation_mode(&cli)?;
 
+    // The execution boundary validates at launch, like the validation mode: a
+    // typo must be refused before any traffic moves, and `yolo` must be
+    // acknowledged on the same command line that selects it.
+    let (execution_mode, accept_unfenced) =
+        harness::types::validate_cli_execution_mode(cli.execution_mode.as_deref(), cli.accept_unfenced)
+            .map_err(|e| anyhow::anyhow!(e))?;
+
     // No subcommand → launch the Claude-Code-style interactive session.
     let cmd = match cli.cmd.take() {
         Some(c) => c,
@@ -1398,6 +1425,9 @@ async fn main() -> anyhow::Result<()> {
                 oob_http: cli.oob_http.clone(),
                 oob_dns: cli.oob_dns.clone(),
                 sms: cli.sms.clone(),
+                intercept: cli.intercept.clone(),
+                execution_mode,
+                accept_unfenced,
             };
             repl::repl(&base, auth).await?;
             return Ok(());
@@ -1507,12 +1537,12 @@ async fn main() -> anyhow::Result<()> {
             println!("\n  Summary: {ok} ok, {warn} warnings, {fail} failures\n");
         }
         Cmd::Network { target, a } => {
-            let cfg = build_infra_cfg(&cli, &target, a, "network").await?;
+            let cfg = build_infra_cfg(&cli, &target, a, "network", execution_mode, accept_unfenced).await?;
             let out = run_mode(&base, cfg, false, Mode::Host).await?;
             report_run(&out)?;
         }
         Cmd::Ad { target, a } => {
-            let cfg = build_infra_cfg(&cli, &target, a, "ad").await?;
+            let cfg = build_infra_cfg(&cli, &target, a, "ad", execution_mode, accept_unfenced).await?;
             let out = run_mode(&base, cfg, false, Mode::Host).await?;
             report_run(&out)?;
         }
@@ -1530,7 +1560,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(l) => format!("{prov}-{l}"),
                 None => prov.to_string(),
             };
-            let cfg = build_infra_cfg(&cli, &target, a, &format!("cloud:{prov}")).await?;
+            let cfg = build_infra_cfg(&cli, &target, a, &format!("cloud:{prov}"), execution_mode, accept_unfenced).await?;
             if !offline {
                 if let Some(missing) = cloud_credentials_missing(prov) {
                     anyhow::bail!("{missing}");
@@ -1615,6 +1645,7 @@ async fn main() -> anyhow::Result<()> {
                 } else { url }
             };
             let mut cfg = RunConfig::new(&url);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
             cfg.chain_depth = chain_depth;
@@ -1683,6 +1714,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Whitebox { path, models, max_agents, vote_n, chain_depth, recon, quick, research, offline, subscription, jira, only, verbose } => {
             let path = resolve_source(&base, &path)?; // local path OR github URL/owner/repo
             let mut cfg = RunConfig::new(&path);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
             cfg.chain_depth = chain_depth;
@@ -1708,6 +1740,7 @@ async fn main() -> anyhow::Result<()> {
             let repo = resolve_source(&base, &repo)?; // local path OR github URL/owner/repo
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
             let mut cfg = RunConfig::new(&url);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.repo = Some(repo);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
@@ -1736,6 +1769,7 @@ async fn main() -> anyhow::Result<()> {
             let repo = match repo { Some(r) => Some(resolve_source(&base, &r)?), None => None }; // github URL ok
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
             let mut cfg = RunConfig::new(&url);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
             cfg.chain_depth = chain_depth;
@@ -1765,6 +1799,7 @@ async fn main() -> anyhow::Result<()> {
             println!("  sha256:   {}", info.sha256);
             if let Some(w) = &info.warning { println!("  \x1b[33m⚠ {w}\x1b[0m"); }
             let mut cfg = RunConfig::new(&info.path);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.profile = Some(plat);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
@@ -1785,6 +1820,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Container { image, models, max_agents, vote_n, offline, subscription, focus, verbose } => {
             let mut cfg = RunConfig::new(&image);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
             cfg.offline = offline;
@@ -1799,6 +1835,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Host { target, models, creds, focus, max_agents, vote_n, chain_depth, recon, offline, subscription, verbose } => {
             let mut cfg = RunConfig::new(&target);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
             cfg.chain_depth = chain_depth;
@@ -1844,6 +1881,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Aitest { url, models, auth, focus, max_agents, vote_n, offline, subscription, verbose } => {
             let url = if url.starts_with("http") { url } else { format!("https://{url}") };
             let mut cfg = RunConfig::new(&url);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.max_agents = max_agents;
             cfg.vote_n = vote_n;
             cfg.offline = offline;
@@ -1863,6 +1901,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Skills { path, models, vote_n, offline, subscription, verbose } => {
             let path = resolve_source(&base, &path)?; // local path OR github URL
             let mut cfg = RunConfig::new(&path);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.vote_n = vote_n;
             cfg.offline = offline;
             cfg.subscription = subscription;
@@ -1877,6 +1916,7 @@ async fn main() -> anyhow::Result<()> {
             let path = clone_pr(&base, &ig, &owner_repo, number)?;
             println!("  🔍 white-box review of {owner_repo} PR #{number}");
             let mut cfg = RunConfig::new(&path);
+            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
             cfg.vote_n = vote_n;
             cfg.chain_depth = chain_depth;
             cfg.recon_intensity = recon;
@@ -1913,6 +1953,7 @@ async fn main() -> anyhow::Result<()> {
                         let url = ig.authed_clone_url(&format!("https://github.com/{owner_repo}"));
                         if run_git(&["clone", "--depth", "1", "--branch", &branch, &url, &dest.display().to_string()]).is_ok() {
                             let mut cfg = RunConfig::new(dest.display().to_string());
+                            apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
                             cfg.subscription = subscription;
                             cfg.verbose = verbose;
                             if !models.is_empty() { cfg.models = models.clone(); }
@@ -1988,8 +2029,16 @@ pub(crate) fn persist_denied_status(workdir: &Path, code: &str) -> std::io::Resu
 /// agents to authenticate themselves.
 /// The engagement config shared by `network`, `ad` and `cloud`: same wiring as
 /// `host`, plus the profile that decides which agents apply.
-async fn build_infra_cfg(cli: &Cli, target: &str, a: InfraArgs, profile: &str) -> anyhow::Result<RunConfig> {
+async fn build_infra_cfg(
+    cli: &Cli,
+    target: &str,
+    a: InfraArgs,
+    profile: &str,
+    execution_mode: harness::types::ExecutionMode,
+    accept_unfenced: bool,
+) -> anyhow::Result<RunConfig> {
     let mut cfg = RunConfig::new(target);
+    apply_cli_exec_cfg(&mut cfg, cli, execution_mode, accept_unfenced);
     cfg.max_agents = a.max_agents;
     cfg.vote_n = a.vote_n;
     cfg.chain_depth = a.chain_depth;
@@ -4286,5 +4335,116 @@ mod sec023_tests {
                 "{arm} must consume --scope-file via apply_scope_file_cfg"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sec010_tests {
+    use super::*;
+
+    // SEC-010: --execution-mode/--accept-unfenced are global clap args, so they
+    // must parse on a no-subcommand interactive launch AND after each
+    // subcommand — an unrecognized flag here would abort clap and silently kill
+    // the launch. The full Cmd enum is large enough that clap's derive
+    // recursion needs a main-sized stack.
+    #[test]
+    fn execution_mode_parses_global_with_and_without_subcommand() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let a = ["neurosploit", "--execution-mode", "yolo", "--accept-unfenced"];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert!(cli.cmd.is_none());
+                assert_eq!(cli.execution_mode.as_deref(), Some("yolo"));
+                assert!(cli.accept_unfenced);
+
+                let a = ["neurosploit", "run", "http://t.example", "--execution-mode", "scoped"];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert!(matches!(cli.cmd, Some(Cmd::Run { .. })));
+                assert_eq!(cli.execution_mode.as_deref(), Some("scoped"));
+                assert!(!cli.accept_unfenced);
+
+                let a = [
+                    "neurosploit",
+                    "whitebox",
+                    "/tmp/repo",
+                    "--execution-mode",
+                    "yolo",
+                    "--accept-unfenced",
+                ];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert!(matches!(cli.cmd, Some(Cmd::Whitebox { .. })));
+                assert_eq!(cli.execution_mode.as_deref(), Some("yolo"));
+                assert!(cli.accept_unfenced);
+
+                // Absent: no mode and no ack — the validated default stays Scoped.
+                let a = ["neurosploit", "run", "http://t.example"];
+                let cli = Cli::try_parse_from(a).unwrap();
+                assert_eq!(cli.execution_mode, None);
+                assert!(!cli.accept_unfenced);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    // SEC-010: a bare --execution-mode never becomes an empty-string mode —
+    // clap must refuse the missing value instead of silently defaulting.
+    #[test]
+    fn bare_execution_mode_without_value_fails_clap() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                assert!(Cli::try_parse_from(["neurosploit", "--execution-mode"]).is_err());
+                assert!(
+                    Cli::try_parse_from(["neurosploit", "run", "http://t.example", "--execution-mode"]).is_err()
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    // SEC-010 C2: the launch-validated pair threads onto the one-shot
+    // RunConfig with the intercept route, and a flagless launch keeps the
+    // fenced defaults.
+    #[test]
+    fn apply_cli_exec_cfg_threads_intercept_mode_ack() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "neurosploit",
+                    "--execution-mode",
+                    "yolo",
+                    "--accept-unfenced",
+                    "--intercept",
+                    "burp",
+                ])
+                .unwrap();
+                let (execution_mode, accept_unfenced) =
+                    harness::types::validate_cli_execution_mode(cli.execution_mode.as_deref(), cli.accept_unfenced)
+                        .unwrap();
+                let mut cfg = RunConfig::new("https://t.example");
+                assert_eq!(cfg.execution_mode, harness::types::ExecutionMode::Scoped);
+                assert!(!cfg.accept_unfenced);
+                apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
+                assert_eq!(cfg.execution_mode, harness::types::ExecutionMode::Yolo);
+                assert!(cfg.accept_unfenced);
+                assert_eq!(cfg.intercept.as_deref(), Some("burp"));
+
+                let cli = Cli::try_parse_from(["neurosploit"]).unwrap();
+                let (execution_mode, accept_unfenced) =
+                    harness::types::validate_cli_execution_mode(cli.execution_mode.as_deref(), cli.accept_unfenced)
+                        .unwrap();
+                let mut cfg = RunConfig::new("https://t.example");
+                apply_cli_exec_cfg(&mut cfg, &cli, execution_mode, accept_unfenced);
+                assert_eq!(cfg.execution_mode, harness::types::ExecutionMode::Scoped);
+                assert!(!cfg.accept_unfenced);
+                assert_eq!(cfg.intercept, None);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

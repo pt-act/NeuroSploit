@@ -109,26 +109,11 @@ pub fn http_client() -> reqwest::Client {
     client()
 }
 
-fn client() -> reqwest::Client {
+/// The shared builder settings (timeout, TLS tolerance, UA, proxy env) with an
+/// explicit redirect policy. Never `.build()`s — see [`finish_builder`].
+fn base_builder(redirect: reqwest::redirect::Policy) -> reqwest::ClientBuilder {
     let ua = std::env::var("NEUROSPLOIT_UA").ok().filter(|v| !v.trim().is_empty())
         .unwrap_or_else(crate::pipeline::default_user_agent);
-    // Redirects are followed, but a redirect to a private/loopback address is
-    // refused — that is the SSRF-redirect-to-internal pivot, and reqwest would
-    // otherwise chase it off the authorized surface. Normal cross-host
-    // redirects between public hosts are still followed (the scope layer judges
-    // the findings; this only stops the network-level pivot).
-    let redirect = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.stop();
-        }
-        let host = crate::netguard::normalize_host(attempt.url().host_str().unwrap_or(""));
-        if let Some(ip) = crate::netguard::parse_ip_any(&host) {
-            if crate::netguard::is_private(&ip) {
-                return attempt.stop();
-            }
-        }
-        attempt.follow()
-    });
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .danger_accept_invalid_certs(true)
@@ -140,7 +125,66 @@ fn client() -> reqwest::Client {
             if let Ok(px) = reqwest::Proxy::all(&p) { b = b.proxy(px); }
         }
     }
+    b
+}
+
+fn finish_builder(b: reqwest::ClientBuilder) -> reqwest::Client {
     b.build().unwrap_or_default()
+}
+
+/// A client that treats 3xx as data, not navigation (replay semantics: every
+/// hop is a fresh, individually scope-checked request).
+pub fn no_redirect_client() -> reqwest::Client {
+    finish_builder(base_builder(reqwest::redirect::Policy::none()))
+}
+
+/// The client for a run. `None` keeps legacy redirect hardening (max 5 hops,
+/// literal-private stop, rebind-guarded names). `Some(policy)` adds the scope
+/// gate on every redirect hop — a 3xx walking an in-scope request off to an
+/// out-of-scope host is refused at the client, not chased.
+pub fn client_for(policy: Option<crate::scope::ScopePolicy>) -> reqwest::Client {
+    let guard = std::sync::Arc::new(std::sync::Mutex::new(crate::netguard::RebindGuard::new()));
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let host = crate::netguard::normalize_host(attempt.url().host_str().unwrap_or(""));
+        let mut g = match guard.lock() {
+            Ok(g) => g,
+            Err(_) => return attempt.stop(),
+        };
+        match &policy {
+            None => {
+                // Legacy: literal-private redirect targets are refused (the
+                // SSRF-redirect-to-internal pivot); names are rebind-pinned.
+                if let Some(ip) = crate::netguard::parse_ip_any(&host) {
+                    if crate::netguard::is_private(&ip) {
+                        return attempt.stop();
+                    }
+                    return attempt.follow();
+                }
+                if crate::netguard::pin(&host, &mut g).is_err() {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            }
+            Some(p) => {
+                let from_url = attempt.previous().last().map(|u| u.as_str()).unwrap_or("");
+                if crate::netguard::redirect_allowed(from_url, attempt.url().as_str(), |u| p.check(u, crate::scope::Action::Probe).allowed()).is_err() {
+                    return attempt.stop();
+                }
+                if crate::netguard::pin_with(&host, &mut g, p.explicitly_hard_host(&host), crate::netguard::resolve).is_err() {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            }
+        }
+    });
+    finish_builder(base_builder(redirect))
+}
+
+fn client() -> reqwest::Client {
+    client_for(None)
 }
 
 fn hget(h: &reqwest::header::HeaderMap, k: &str) -> String {
@@ -262,12 +306,12 @@ pub async fn probe_in_scope(target: &str, policy: &crate::scope::ScopePolicy) ->
         return p;
     }
     if let crate::scope::Decision::Warn(w) = d {
-        let mut p = probe(target).await;
+        let mut p = probe_using(target, &client_for(Some(policy.clone()))).await;
         p.notes.push(format!("scope guard: {w}"));
         scope_filter_disclosures(&mut p, policy);
         return p;
     }
-    let mut p = probe(target).await;
+    let mut p = probe_using(target, &client_for(Some(policy.clone()))).await;
     scope_filter_disclosures(&mut p, policy);
     p
 }
@@ -288,8 +332,11 @@ fn scope_filter_disclosures(p: &mut Probe, policy: &crate::scope::ScopePolicy) {
 }
 
 pub async fn probe(target: &str) -> Probe {
+    probe_using(target, &client()).await
+}
+
+async fn probe_using(target: &str, c: &reqwest::Client) -> Probe {
     let mut p = Probe { url: target.to_string(), ..Default::default() };
-    let c = client();
 
     let resp = match c.get(target).send().await {
         Ok(r) => r,
@@ -568,5 +615,151 @@ mod tests {
         let html = r#"<form action="/login"><input name="user"><input type="password" name="pw"></form>"#;
         let f = parse_forms(html);
         assert_eq!(f[0].kind, "login");
+    }
+}
+
+#[cfg(test)]
+mod sec010_c7_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Loopback HTTP mock: routes by request path, counts connections.
+    async fn mock<F>(route: F, hits: Option<Arc<AtomicUsize>>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str) -> String + Send + Sync + 'static,
+    {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                if let Some(c) = &hits {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut buf = [0u8; 8192];
+                let mut got = Vec::new();
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut s, &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            got.extend_from_slice(&buf[..n]);
+                            if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&got).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let resp = route(&path);
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+            }
+        });
+        (addr, h)
+    }
+
+    fn http_ok(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    fn http_redirect(to: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+    }
+
+    fn http_404() -> String {
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    }
+
+    fn policy_with(hard: Vec<crate::scope::Pattern>) -> crate::scope::ScopePolicy {
+        let mut p = crate::scope::ScopePolicy::for_target("http://127.0.0.1/");
+        p.hard = hard;
+        p.soft.max_requests_per_minute = 0;
+        p
+    }
+
+    fn fn_slice<'a>(src: &'a str, head: &str) -> &'a str {
+        let i = src.find(head).expect("function head present");
+        let rest = &src[i + head.len()..];
+        let end = ["\nfn ", "\npub fn ", "\npub async fn ", "\nasync fn ", "\n    fn ", "\n    pub fn "]
+            .iter()
+            .filter_map(|m| rest.find(*m))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// FN-7 behavioral: a redirect that walks the request off the authorized
+    /// URL prefix is never followed. Isolation: the redirect target is the
+    /// LITERAL `127.0.0.1`, which the C4 pin literal rule admits regardless of
+    /// `allow_private_name` — so the only thing that can refuse port B is the
+    /// redirect closure's scope check. UrlPrefix keeps `:port`, so port A does
+    /// not cover port B.
+    #[tokio::test]
+    async fn fn7_a_redirect_off_the_url_prefix_is_never_followed() {
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let (b_addr, bh) = mock(
+            |_| http_ok("<html><title>SECRET-BODY</title></html>"),
+            Some(hits_b.clone()),
+        ).await;
+        let b_url = format!("http://{b_addr}/secret");
+        let (a_addr, ah) = mock(move |p: &str| if p == "/redir" { http_redirect(&b_url) } else { http_404() }, None).await;
+        let pol = policy_with(vec![crate::scope::Pattern::UrlPrefix(format!("http://{a_addr}"))]);
+        let p = probe_in_scope(&format!("http://{a_addr}/redir"), &pol).await;
+        ah.abort();
+        bh.abort();
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0, "the scope gate must refuse the cross-port redirect");
+        assert_eq!(p.status, 302, "the 3xx is returned as data, not chased");
+        let dump = serde_json::to_string(&p).unwrap();
+        assert!(!dump.contains("SECRET-BODY"), "target B must never have been fetched: {dump}");
+    }
+
+    /// FN-7 marker pair: the scope gate exists exactly once, inside
+    /// `client_for`, and the fixture mutation removes it.
+    #[test]
+    fn fn7_client_for_scope_gate_marker_pair() {
+        let src = include_str!("probe.rs");
+        let m = format!("netguard::redirect_{}(", "allowed");
+        assert_eq!(src.split(&m).count() - 1, 1, "redirect_allowed must gate redirect hops exactly once");
+        let closure = format!("|u| p.check(u, crate::scope::Action::Probe).{}()", "allowed");
+        assert_eq!(src.split(&closure).count() - 1, 1, "the scope closure must appear exactly once");
+        let slice = fn_slice(src, "pub fn client_for(");
+        assert_eq!(slice.split(&closure).count() - 1, 1, "the closure must live inside client_for");
+        assert_eq!(slice.split(&m).count() - 1, 1, "redirect_allowed must live inside client_for");
+        let mutated = src.replace(&closure, "|_| true");
+        assert_ne!(mutated, src);
+        assert_eq!(mutated.split(&closure).count() - 1, 0, "mutation must remove the closure marker");
+        let neighbor = format!("pub fn no_redirect_{}", "client");
+        assert_eq!(src.split(&neighbor).count() - 1, 1);
+        assert_eq!(mutated.split(&neighbor).count() - 1, 1, "neighbor marker unchanged");
+    }
+
+    /// FP-5 positive control for FN-7: when both endpoints are IN scope the
+    /// redirect is followed and the destination body is kept. `Host("127.0.0.1")`
+    /// matches any port on the loopback literal and counts as an explicit hard
+    /// host for the pin.
+    #[tokio::test]
+    async fn fp5_an_in_scope_redirect_is_followed_and_the_body_is_kept() {
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let (b_addr, bh) = mock(|_| http_ok("<html><title>BODY-B</title></html>"), Some(hits_b.clone())).await;
+        let b_next = format!("http://{b_addr}/next");
+        let (a_addr, ah) = mock(move |p: &str| if p == "/redir" { http_redirect(&b_next) } else { http_404() }, None).await;
+        let pol = policy_with(vec![crate::scope::Pattern::Host("127.0.0.1".into())]);
+        let p = probe_in_scope(&format!("http://{a_addr}/redir"), &pol).await;
+        assert_eq!(p.status, 200, "an in-scope redirect must be followed");
+        assert_eq!(p.title, "BODY-B", "the destination body must be kept");
+        // the probe's own two requests to the followed URL (initial GET + CORS
+        // re-probe); baseline and path fetches go to A and never follow.
+        assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+        // A plain non-redirect 200 probe is unaffected.
+        let p2 = probe_in_scope(&format!("http://{b_addr}/direct"), &pol).await;
+        ah.abort();
+        bh.abort();
+        assert_eq!(p2.status, 200);
+        assert_eq!(p2.title, "BODY-B");
     }
 }

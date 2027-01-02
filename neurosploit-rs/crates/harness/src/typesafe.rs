@@ -147,7 +147,7 @@ impl TypeSafe {
         let bearer = key.is_some();
         Some(TypeSafe {
             key: key.unwrap_or_default(),
-            client: reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap_or_default(),
+            client: reqwest::Client::builder().timeout(Duration::from_secs(60)).no_proxy().build().unwrap_or_default(),
             endpoint: endpoint.unwrap_or_else(|| DEFAULT_ENDPOINT.to_string()),
             model: std::env::var("NEUROSPLOIT_DECISION_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| DEFAULT_MODEL.to_string()),
             bearer,
@@ -155,7 +155,7 @@ impl TypeSafe {
     }
 
     pub fn new(key: &str) -> TypeSafe {
-        TypeSafe { key: key.to_string(), client: reqwest::Client::new(), endpoint: DEFAULT_ENDPOINT.to_string(), model: DEFAULT_MODEL.to_string(), bearer: true }
+        TypeSafe { key: key.to_string(), client: reqwest::Client::builder().no_proxy().build().unwrap_or_default(), endpoint: DEFAULT_ENDPOINT.to_string(), model: DEFAULT_MODEL.to_string(), bearer: true }
     }
 
     /// Which backend this instance talks to, for the run banner.

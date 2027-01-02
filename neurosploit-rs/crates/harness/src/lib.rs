@@ -80,6 +80,7 @@ pub mod memory;
 pub mod policy;
 pub mod poc;
 pub mod pomdp;
+pub mod choke;
 pub mod proxy;
 pub mod prosecutor;
 pub mod reactive;
@@ -204,7 +205,7 @@ pub use noise_governor::{NoiseGovernor, GovernorConfig, RequestDecision, Governo
 /// Download bytes over HTTPS with a bounded timeout. Used by the app to fetch
 /// the pinned agent library when it is not present next to the binary.
 pub async fn fetch_bytes(url: &str, timeout_secs: u64) -> anyhow::Result<Vec<u8>> {
-    let b = reqwest::Client::new()
+    let b = reqwest::Client::builder().no_proxy().build().unwrap_or_default()
         .get(url)
         .header("user-agent", "neurosploit")
         .timeout(std::time::Duration::from_secs(timeout_secs))

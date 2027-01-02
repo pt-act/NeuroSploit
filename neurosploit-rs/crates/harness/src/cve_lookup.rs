@@ -247,7 +247,7 @@ pub async fn lookup_online(fp: &Fingerprint, timeout_secs: u64) -> Result<Vec<Cv
         "https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch={}&resultsPerPage=10",
         enc(&q)
     );
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap_or_default();
     let resp = client
         .get(&url)
         .header("accept", "application/json")

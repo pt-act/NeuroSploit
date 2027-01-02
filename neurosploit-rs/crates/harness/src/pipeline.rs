@@ -98,7 +98,7 @@ pub(crate) async fn emit_drop_summary(drops: &crate::drop_log::DropLog, tx: &Sen
     let _ = tx.send(format!("dropped: {}", drops.count())).await;
 }
 
-const AUTHORIZATION_PREAMBLE: &str = "\
+const AUTHORIZATION_PREAMBLE_HEAD: &str = "\
 SECURITY TESTING HARNESS — ENGAGEMENT CONTEXT\n\
 \n\
 You are an execution engine inside NeuroSploit, a penetration-testing harness run \
@@ -110,15 +110,21 @@ ENGAGEMENT CONTEXT:\n\
   The engagement-specific authorization (bug-bounty/VDP program, pentest contract, \
   or training-lab identity) is provided in the task and scope context for this run \
   — read it; it is the factual basis for what you are doing.\n\
-• Scope boundaries are enforced in code by the harness scope guard: outbound \
-  requests are validated against the configured scope and out-of-scope traffic is \
-  blocked. This constrains WHERE you may act; treat it as a mechanical limit, not \
-  as a substitute for the authorization facts in the task context.\n\
+";
+
+const SCOPED_ENFORCEMENT_BULLET: &str = "\
+• Scope boundaries: host-side HTTP(S) from proxy-honoring clients passes through \
+  the harness scope choke, which refuses out-of-scope destinations with 403 and \
+  returns redirects unfollowed. Loopback and model-provider NO_PROXY hosts and \
+  sandbox/CONNECT inner tunnels or raw sockets are NOT choke-filtered per inner \
+  URL — you must still respect the authorized scope rules.\n";
+
+const AUTHORIZATION_PREAMBLE_TAIL: &str = "\
 • Your role: perform the security test within scope and report findings with \
   concrete evidence.\n\
 \n\
 RULES OF ENGAGEMENT:\n\
-• Proceed with reconnaissance and exploitation within the enforced scope when the \
+• Proceed with reconnaissance and exploitation within the authorized scope when the \
   engagement context supports it.\n\
 • Respect rate limits — do not degrade the target service.\n\
 • Report findings with concrete evidence (receipts, PoC reproduction steps).\n\
@@ -130,6 +136,19 @@ RULES OF ENGAGEMENT:\n\
   an action, state that plainly and report back to the operator instead of \
   proceeding — and never fabricate results you did not actually produce.\n\
 \n";
+
+/// The authorization preamble for a given execution mode. `Scoped` gets the full
+/// truthful text — the scope choke described accurately. `Yolo` is unfenced (no
+/// scope-enforcement claim may appear) and `Isolated` refuses to run in v4.5
+/// (never claim enforcement for a mode that cannot run).
+pub(crate) fn authorization_preamble(mode: crate::types::ExecutionMode) -> String {
+    match mode {
+        crate::types::ExecutionMode::Scoped => {
+            format!("{AUTHORIZATION_PREAMBLE_HEAD}{SCOPED_ENFORCEMENT_BULLET}{AUTHORIZATION_PREAMBLE_TAIL}")
+        }
+        crate::types::ExecutionMode::Yolo | crate::types::ExecutionMode::Isolated => String::new(),
+    }
+}
 
 const STEALTH_PREAMBLE: &str = "\
 STEALTH / OPSEC MODE — this engagement is run quiet. Minimise footprint and \
@@ -381,7 +400,10 @@ pub(crate) fn operator_directives(cfg: &RunConfig) -> String {
     // operator-declared; the harness enforces the boundary.
     let has_scope = !cfg.scope.hard.is_empty() || !cfg.target.is_empty();
     if has_scope {
-        s.push_str(AUTHORIZATION_PREAMBLE);
+        s.push_str(&authorization_preamble(cfg.execution_mode));
+    }
+    if cfg.execution_mode == crate::types::ExecutionMode::Yolo {
+        s.push_str("EXECUTION MODE — yolo (unfenced): the operator accepted scope-promise-off; scope entries below are context only and are not enforced by the harness choke.\n");
     }
     if let Some(a) = cfg.authorization.as_deref().filter(|x| !x.trim().is_empty()) {
         s.push_str(&format!("PROGRAM REFERENCE: {a}\n"));
@@ -398,7 +420,7 @@ pub(crate) fn operator_directives(cfg: &RunConfig) -> String {
     // Scope is enforced in code (see `crate::scope`); this block exists so the
     // agent does not burn a round trip discovering a boundary the guard would
     // have refused anyway. The prose version alone was never a control.
-    s.push_str(&effective_scope(cfg).prompt_block());
+    s.push_str(&effective_scope(cfg).prompt_block_for_mode(cfg.execution_mode == crate::types::ExecutionMode::Scoped));
     if let Some(oos) = cfg.out_of_scope.as_deref().filter(|x| !x.trim().is_empty()) {
         s.push_str(&format!(
             "OUT OF SCOPE — additional operator constraints (techniques, flows, data) beyond the host rules above: {oos}\n"));
@@ -660,7 +682,7 @@ fn memory_directives(cfg: &RunConfig) -> String {
 /// Tool-usage doctrine prepended to recon/exploit prompts so the agent knows
 /// exactly what it may use. Best run on Kali Linux (or the Kali Docker image),
 /// where these tools are preinstalled.
-fn tool_doctrine(mcp_on: bool) -> String {
+fn tool_doctrine(mcp_on: bool, mode: crate::types::ExecutionMode) -> String {
     let browser = if mcp_on {
         "BROWSER (Playwright MCP is available — USE IT, don't rely on curl alone): for any JS-heavy / SPA / Angular / React / Vue target, DRIVE THE REAL BROWSER — navigate, wait for the app to render, read the live DOM, click through client-side routes (e.g. #/admin, #/administration, #/score-board), submit forms, and watch the NETWORK requests the app makes to discover the real REST/GraphQL API. PROVE client-side issues (XSS actually firing, DOM sinks, auth flows) in the browser and capture a screenshot as evidence. Use curl for the API/backend calls you discover; use the browser for anything the SPA renders or executes client-side."
     } else {
@@ -727,7 +749,7 @@ fn tool_doctrine(mcp_on: bool) -> String {
          - {ua}{proxy}{pocs}\
          Use only what is installed; degrade gracefully. Never block on a single tool install. Never run destructive or DoS actions.\n\n",
         ua = ua_line(),
-        proxy = proxy_line(),
+        proxy = proxy_line(mode),
         pocs = pocs_line(),
     );
     if std::env::var("NEUROSPLOIT_C2").ok().as_deref() == Some("1") {
@@ -803,32 +825,18 @@ pub fn realistic_user_agent() -> &'static str {
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 }
 
-/// Browser prefetch: when a WAF/JS-challenge blocks curl, use a headless
-/// browser to render key endpoints and collect the real HTML.  Returns a
-/// context block that agents receive instead of having to fetch pages
-/// themselves (which would hit the WAF and produce hallucinated evidence).
-async fn browser_prefetch(
-    target: &str,
-    recon_json: &str,
-    tx: &Sender<String>,
-) -> String {
-    let urls = extract_prefetch_urls(target, recon_json);
-    if urls.is_empty() {
-        return String::new();
-    }
-    let _ = tx.send(format!(
-        "🌐 browser prefetch: fetching {} endpoint(s) through headless Chromium to bypass WAF",
-        urls.len()
-    )).await;
-
-    let script = r#"
+/// The headless-prefetch driver JS. `process.argv[3]` (when set) is the scope
+/// choke proxy URL; a falsy value selects the no-proxy launch branch.
+fn browser_prefetch_script() -> String {
+    r#"
 const { chromium } = require('playwright');
 (async () => {
     const urls = JSON.parse(process.argv[2]);
+    const proxyUrl = process.argv[3] || '';
     const results = {};
     let browser;
     try {
-        browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+        browser = await chromium.launch({ headless: true, args: proxyUrl ? ['--no-sandbox', '--proxy-server=' + proxyUrl] : ['--no-sandbox'] });
     } catch (e) {
         console.log(JSON.stringify({ error: 'browser_launch_failed: ' + e.message }));
         return;
@@ -852,10 +860,31 @@ const { chromium } = require('playwright');
     await browser.close();
     console.log(JSON.stringify(results));
 })();
-"#;
+"#.to_string()
+}
+
+/// Browser prefetch: when a WAF/JS-challenge blocks curl, use a headless
+/// browser to render key endpoints and collect the real HTML.  Returns a
+/// context block that agents receive instead of having to fetch pages
+/// themselves (which would hit the WAF and produce hallucinated evidence).
+async fn browser_prefetch(
+    target: &str,
+    recon_json: &str,
+    tx: &Sender<String>,
+) -> String {
+    let urls = extract_prefetch_urls(target, recon_json);
+    if urls.is_empty() {
+        return String::new();
+    }
+    let _ = tx.send(format!(
+        "🌐 browser prefetch: fetching {} endpoint(s) through headless Chromium to bypass WAF",
+        urls.len()
+    )).await;
+
+    let script = browser_prefetch_script();
 
     let script_path = "/tmp/ns_browser_prefetch.js";
-    if let Err(e) = std::fs::write(script_path, script) {
+    if let Err(e) = std::fs::write(script_path, &script) {
         let _ = tx.send(format!("⚠ browser prefetch: failed to write script: {e}")).await;
         return String::new();
     }
@@ -866,6 +895,7 @@ const { chromium } = require('playwright');
         tokio::process::Command::new("node")
             .arg(script_path)
             .arg(&urls_json)
+            .arg(std::env::var("NEUROSPLOIT_PROXY").unwrap_or_default())
             .output(),
     ).await;
 
@@ -1428,16 +1458,27 @@ pub fn strip_attribution_text(text: &str) -> String {
     s.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string()
 }
 
-/// If a local proxy is configured (Burp/ZAP), tell agents to route HTTP through
-/// it so the operator can inspect/replay traffic in Burp Suite.
-fn proxy_line() -> String {
-    match std::env::var("NEUROSPLOIT_PROXY").ok().filter(|v| !v.trim().is_empty()) {
-        Some(p) => format!(
-            "PROXY: route ALL HTTP through the local intercepting proxy at {p} (Burp/ZAP) so the operator can \
-             inspect & replay in Burp — add `--proxy {p} -k` to every curl (and set http(s)_proxy for other tools). \
-             Send anything noteworthy through it for manual review.\n         "),
-        None => String::new(),
+/// If a local proxy is configured, tell agents how to route HTTP through it.
+/// The wording is mode-truthful: a scoped run routes through the harness scope
+/// choke (which 403s out-of-scope), a yolo run has only a plain proxy.
+fn proxy_line_for(mode: crate::types::ExecutionMode, proxy: Option<&str>) -> String {
+    let Some(p) = proxy.filter(|v| !v.trim().is_empty()) else {
+        return String::new();
+    };
+    match mode {
+        crate::types::ExecutionMode::Scoped => format!(
+            "PROXY: HTTP(S) traffic must use the harness scope choke at {p} (add `--proxy {p}` to curl when a tool does not \
+             read HTTP_PROXY/HTTPS_PROXY; scope refusals return 403; do not bypass it for target traffic).\n         "
+        ),
+        _ => format!(
+            "PROXY: route HTTP through the configured proxy at {p} (add `--proxy {p} -k` to curl when a tool does not \
+             read HTTP_PROXY/HTTPS_PROXY).\n         "
+        ),
     }
+}
+
+fn proxy_line(mode: crate::types::ExecutionMode) -> String {
+    proxy_line_for(mode, std::env::var("NEUROSPLOIT_PROXY").ok().as_deref())
 }
 
 /// If a PoC directory is set, tell agents to save custom exploit scripts there.
@@ -1942,15 +1983,17 @@ async fn authz_matrix_pass(cfg: &RunConfig, recon: &str, tx: &Sender<String>) ->
         inv.routes.len(),
         creds.roles.len()
     )).await;
+    let eff_scope = effective_scope(cfg);
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(default_scan_headers())
         .user_agent(cfg.user_agent.clone().unwrap_or_else(default_user_agent))
         .build()
         .unwrap_or_default();
     const CAP: usize = 400;
-    crate::authz_matrix::run_pass(&inv, &creds, &cfg.scope, CAP, |m, u, h, b| {
+    crate::authz_matrix::run_pass(&inv, &creds, &eff_scope, CAP, |m, u, h, b| {
         crate::authz_matrix::send_via(&client, m, u, h, b)
     })
     .await
@@ -2091,6 +2134,10 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
     let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return aborted_with(&cfg, Some(e)),
     };
     let cancel = pool.cancel_handle();
 
@@ -2272,42 +2319,6 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
         }
     }
 
-    // Intercepting proxy. Whether it is Burp, an own recording interceptor, or
-    // both, the effect is one env var the reqwest client already honours, plus
-    // the same var exported to agent child commands — so the whole engagement
-    // flows through one point the operator can watch and replay.
-    if let Some(spec) = cfg.intercept.as_deref().filter(|s| !s.trim().is_empty()) {
-        match crate::proxy::ProxyConfig::parse(spec) {
-            Ok(pc) => {
-                if pc.own_interceptor {
-                    let jsonl = cfg.workdir.as_deref().map(|d| format!("{}/flows.jsonl", d.trim_end_matches('/')));
-                    let upstream = pc.upstream.as_ref().map(|t| t.proxy_url());
-                    let mut interceptor = crate::proxy::Interceptor::new(upstream);
-                    if let Some(j) = jsonl { interceptor = interceptor.logging_to(j); }
-                    match interceptor.listen(pc.bind).await {
-                        Ok(()) => { let _ = tx.send(format!("notify: 🕵 {}", pc.summary())).await; }
-                        Err(e) => { let _ = tx.send(format!("notify: ⚠ own interceptor did not bind ({e}) — routing direct")).await; }
-                    }
-                } else if let Some(t) = &pc.upstream {
-                    // A bare tool: warn if it is not actually listening rather
-                    // than failing every request three minutes in.
-                    if !t.is_listening().await {
-                        let _ = tx.send(format!("notify: ⚠ {} is configured but nothing is listening at {} — start it or requests will fail", t.name(), t.proxy_url())).await;
-                    } else {
-                        let _ = tx.send(format!("notify: 🕵 {}", pc.summary())).await;
-                    }
-                }
-                if let Some(url) = pc.client_proxy_url() {
-                    // The reqwest client (probe + replay) reads this; child
-                    // commands get it through the process environment.
-                    std::env::set_var("NEUROSPLOIT_PROXY", &url);
-                    for (k, v) in pc.env() { std::env::set_var(k, v); }
-                }
-            }
-            Err(e) => { let _ = tx.send(format!("notify: ⚠ intercept: {e} — routing direct")).await; }
-        }
-    }
-
     // Auto-sandbox: when the scope includes a wildcard (*.domain) and a container
     // runtime is available, auto-enable the Kali sandbox so the recon toolbox
     // (subfinder, httpx, nuclei, etc.) is available without --sandbox.
@@ -2328,10 +2339,7 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
         let mut sc = crate::sandbox::SandboxConfig::for_engagement(&cfg.run_id);
         if !image.trim().is_empty() { sc = sc.with_image(image); }
         if let Some(w) = cfg.workdir.as_deref() { sc = sc.mounting(w); }
-        let proxy_env: Vec<(String,String)> = std::env::var("NEUROSPLOIT_PROXY").ok()
-            .filter(|v| !v.is_empty())
-            .map(|p| vec![("HTTP_PROXY".into(), p.clone()), ("HTTPS_PROXY".into(), p)])
-            .unwrap_or_default();
+        let proxy_env = crate::choke::sandbox_proxy_env(std::env::var("NEUROSPLOIT_PROXY").ok().as_deref());
         sc = sc.with_env(proxy_env);
         match crate::sandbox::Sandbox::new(sc) {
             Ok(sb) => match sb.ensure().await {
@@ -2350,7 +2358,8 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
             let proj_dir = config_dir.parent().unwrap_or(&config_dir);
             let watch_path = proj_dir.join("mcp.servers.json");
             let reloader = std::sync::Arc::new(
-                crate::mcp_hot_reload::McpReloader::new(config_dir, watch_path),
+                crate::mcp_hot_reload::McpReloader::new(config_dir, watch_path)
+                    .with_proxy_url(std::env::var("NEUROSPLOIT_PROXY").ok()),
             );
             Some(reloader.clone().spawn(Some(tx.clone()), pool.cancel_handle()))
         } else {
@@ -2836,7 +2845,7 @@ pub async fn run(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender
         directives = directives, react = REACT_DOCTRINE, depth = DEPTH_DOCTRINE, decision = DECISION_DOCTRINE,
         explore = EXPLORE_DOCTRINE, spa = spa, safety = SAFETY_DOCTRINE, ops = ops,
         cf_bypass = cf_bypass, waf_adapt = waf_adapt, cag_doctrine = cag_doctrine,
-        doctrine = tool_doctrine(mcp_on), shots = shots, noise = noise_block,
+        doctrine = tool_doctrine(mcp_on, cfg.execution_mode), shots = shots, noise = noise_block,
     );
     let prefix_on = prompt_prefix_enabled();
 
@@ -3600,6 +3609,10 @@ pub async fn run_whitebox(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: S
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
     };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return aborted_with(&cfg, Some(e)),
+    };
 
     pool.set_progress(tx.clone());
     let _ = tx.send(format!("WHITEBOX · repo: {} · {} code agents · models: {}", cfg.target, lib.code.len(),
@@ -3819,6 +3832,10 @@ pub async fn run_greybox(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
     };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return aborted_with(&cfg, Some(e)),
+    };
     // The grant clamps the local safety policy at this entry too.
     if let Ok(Some(cap)) = verify_capability(&cfg) {
         cfg.policy.clamp_to_grant(&cap);
@@ -3840,7 +3857,7 @@ pub async fn run_greybox(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx
         let facts = crate::probe::probe_json(&p);
         match pool.complete_routed(Task::Recon, "recon", RECON_SYS,
             &format!("{}{}OBSERVED HTTP PROBE (real facts — build on these):\n{}\n\nTarget: {}",
-                operator_directives(&cfg), tool_doctrine(pool.mcp_config.is_some()), facts, cfg.target)).await {
+                operator_directives(&cfg), tool_doctrine(pool.mcp_config.is_some(), cfg.execution_mode), facts, cfg.target)).await {
             Ok((m, t)) => { let _ = tx.send(format!("recon complete via {}", m.label())).await; format!("{facts}\n\nMODEL RECON:\n{t}") }
             Err(e) => { let _ = tx.send(format!("recon failed ({e}) — probe facts only")).await; facts }
         }
@@ -3967,7 +3984,7 @@ pub async fn run_greybox(mut cfg: RunConfig, lib: &Library, pool: &ModelPool, tx
                      {{id,title,severity,cwe,endpoint,payload,evidence,impact,remediation,confidence,auth_context,account,secret}}. \
                      Set `auth_context` (authenticated/unauthenticated) and `account` (test user/role used); for a created account set `secret`.",
                     target = target, directives = directives, leads = leads,
-                    react = REACT_DOCTRINE, depth = DEPTH_DOCTRINE, decision = DECISION_DOCTRINE, safety = SAFETY_DOCTRINE, ops = ops, doctrine = tool_doctrine(mcp_on),
+                    react = REACT_DOCTRINE, depth = DEPTH_DOCTRINE, decision = DECISION_DOCTRINE, safety = SAFETY_DOCTRINE, ops = ops, doctrine = tool_doctrine(mcp_on, cfg.execution_mode),
                     body = ag.user.replace("{target}", &target).replace("{recon_json}", &recon),
                 );
                 match pool.complete_routed(Task::Exploit, &ag.name, &ag.system, &user).await {
@@ -4504,7 +4521,7 @@ async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
         let results: Vec<(Vec<Finding>, Vec<String>)> = stream::iter(seeds)
             .map(|(seed, step)| {
                 let (dir, rc, rb, ls, pc, txc) = (round_directives.clone(), recon_ctx.clone(), format!("{recipe_block}{step}"), loot_snapshot.clone(), pivot_ctx_clone.clone(), tx.clone());
-                async move { chain_from_seed(pool, &cfg.target, &dir, &rc, &rb, &seed, &ls, round, max_rounds, &pc, &txc).await }
+                async move { chain_from_seed(pool, &cfg.target, &dir, &rc, &rb, &seed, &ls, round, max_rounds, &pc, &txc, cfg.execution_mode).await }
             })
             .buffer_unordered(4)
             .collect()
@@ -4771,7 +4788,8 @@ async fn attack_chain(pool: &ModelPool, cfg: &RunConfig, recon: &str,
 #[allow(clippy::too_many_arguments)]
 async fn chain_from_seed(pool: &ModelPool, target: &str, directives: &str, recon_ctx: &str,
                          recipe_block: &str, seed: &Finding, loot: &[String],
-                         round: usize, max: usize, pivot_ctx: &str, tx: &Sender<String>) -> (Vec<Finding>, Vec<String>) {
+                         round: usize, max: usize, pivot_ctx: &str, tx: &Sender<String>,
+                         mode: crate::types::ExecutionMode) -> (Vec<Finding>, Vec<String>) {
     if pool.stop_exploiting() {
         return (vec![], vec![]);
     }
@@ -4792,7 +4810,7 @@ async fn chain_from_seed(pool: &ModelPool, target: &str, directives: &str, recon
          From THIS foothold, DECIDE the best directions and PROVE new impact — post-exploitation (loot creds/keys/config/source), credential reuse, privilege escalation (horizontal & vertical), lateral movement to adjacent services/hosts, data exfiltration, and NEW attack surface it exposes. When targeting hosts on a different subnet, USE the pivot proxy instructions above — your tools run on the operator box, not on the compromised host, so without the proxy you cannot reach internal subnets. Every claim needs a real tool receipt.\n\n\
          Reply ONLY JSON: {{\"findings\":[{{id,title,severity,cwe,endpoint,payload,evidence,impact,remediation,confidence}}],\"loot\":[\"cred:user:pass@host\",\"token:...\",\"host:10.0.0.5\",\"endpoint:/internal/api\"]}} (empty arrays are fine).",
         seed.severity, seed.title, seed.endpoint, seed.cwe, seed.payload, seed.evidence,
-        react = REACT_DOCTRINE, depth = DEPTH_DOCTRINE, decision = DECISION_DOCTRINE, chain = CHAIN_DOCTRINE, safety = SAFETY_DOCTRINE, doctrine = tool_doctrine(pool.mcp_config.is_some()),
+        react = REACT_DOCTRINE, depth = DEPTH_DOCTRINE, decision = DECISION_DOCTRINE, chain = CHAIN_DOCTRINE, safety = SAFETY_DOCTRINE, doctrine = tool_doctrine(pool.mcp_config.is_some(), mode),
     );
     let label = format!("chain:{short}");
     match pool.complete_routed(Task::Exploit, &label, CHAIN_SYS, &user).await {
@@ -7738,6 +7756,10 @@ pub async fn run_container(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: 
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
     };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return aborted_with(&cfg, Some(e)),
+    };
 
     pool.set_progress(tx.clone());
     // The SBOM lands next to the run's pocs.
@@ -8153,6 +8175,10 @@ pub async fn run_mobile(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sen
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
     };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return aborted_with(&cfg, Some(e)),
+    };
 
     pool.set_progress(tx.clone());
     let _ = tx.send(format!("MOBILE/BINARY - artifact: {} - {} mobile agents - models: {}", cfg.target, lib.mobile.len(),
@@ -8333,6 +8359,10 @@ pub async fn run_host(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sende
     let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return aborted_with(&cfg, Some(e)),
     };
 
     pool.set_progress(tx.clone());
@@ -9602,6 +9632,18 @@ async fn enumerate_subdomains(
     }).await
 }
 
+/// crt.sh CT-log client: third-party OSINT, not target traffic — `.no_proxy()`
+/// keeps it direct even under the run's choke proxy env.
+fn crtsh_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(30))
+        .default_headers(default_scan_headers())
+        .user_agent(default_user_agent())
+        .no_proxy()
+        .build().unwrap_or_default()
+}
+
 async fn enumerate_subdomains_with<F, Fut>(
     cfg: &RunConfig,
     tx: &Sender<String>,
@@ -9624,12 +9666,7 @@ where
 
     let scope = effective_scope(cfg);
     let seed_host = crate::scope::host_of(&cfg.target);
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(std::time::Duration::from_secs(30))
-        .default_headers(default_scan_headers())
-        .user_agent(cfg.user_agent.clone().unwrap_or_else(|| default_user_agent()))
-        .build().unwrap_or_default();
+    let client = crtsh_client();
 
     // 1) Enumerate via crt.sh (certificate transparency) — unauthenticated HTTP.
     let mut candidates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -9760,7 +9797,7 @@ where
 async fn deep_recon(cfg: &RunConfig, pool: &ModelPool, probe_facts: &str, tx: &Sender<String>) -> String {
     let intensity = cfg.recon_intensity.max(1);
     let extra_rounds = intensity.saturating_sub(1).min(3);
-    let doctrine = tool_doctrine(pool.mcp_config.is_some());
+    let doctrine = tool_doctrine(pool.mcp_config.is_some(), cfg.execution_mode);
     let intensity_dir = recon_intensity_directive(intensity);
     let dir = operator_directives(cfg);
     // #15 — the probe facts include content the TARGET controls (titles, body
@@ -9868,6 +9905,10 @@ pub async fn run_ai(cfg: RunConfig, lib: &Library, pool: &ModelPool, tx: Sender<
     let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return aborted_with(&cfg, Some(e)),
     };
 
     pool.set_progress(tx.clone());
@@ -9979,6 +10020,10 @@ pub async fn run_skills_audit(cfg: RunConfig, lib: &Library, pool: &ModelPool, t
     let drops = match crate::drop_log::run_context_entry(&cfg, &tx) {
         Ok(d) => d,
         Err(code) => return aborted_with(&cfg, Some(code)),
+    };
+    let _choke = match crate::choke::start_for_run(&cfg, pool.cancel_handle(), &tx).await {
+        Ok(g) => Some(g),
+        Err(e) => return aborted_with(&cfg, Some(e)),
     };
 
     pool.set_progress(tx.clone());
@@ -11991,5 +12036,68 @@ mod sec008_tests {
         assert_eq!(vault[0].account, "alice");
         assert_eq!(vault[0].secret, "s3cr3t-agent-made");
         assert_eq!(mode_of(&jsonl), 0o600, "vault.jsonl is repaired to 0600 at collect");
+    }
+}
+
+#[cfg(test)]
+mod sec010_c8_tests {
+    #[test]
+    fn browser_prefetch_script_gates_the_proxy_on_argv3() {
+        let s = super::browser_prefetch_script();
+        assert!(s.contains("process.argv[3]"), "prefetch must read the proxy from argv[3]");
+        assert!(s.contains("proxyUrl ?"), "prefetch must gate --proxy-server on the proxy value");
+        assert!(s.contains("--proxy-server="), "prefetch must pass --proxy-server when set");
+    }
+}
+
+#[cfg(test)]
+mod sec010_c9_tests {
+    use super::*;
+    use crate::types::ExecutionMode;
+
+    #[test]
+    fn fp7_scoped_preamble_is_truthful_and_non_empty() {
+        let p = authorization_preamble(ExecutionMode::Scoped);
+        assert!(!p.is_empty(), "scoped preamble must be non-empty");
+        assert!(p.contains("Scope boundaries"), "scoped preamble must describe the choke: {p}");
+        assert!(!p.contains("every outbound request"), "must not overclaim: {p}");
+    }
+
+    #[test]
+    fn fp7_yolo_preamble_is_empty() {
+        assert!(authorization_preamble(ExecutionMode::Yolo).is_empty());
+        assert!(authorization_preamble(ExecutionMode::Isolated).is_empty());
+    }
+
+    #[test]
+    fn fp7_yolo_directives_never_claim_scope_enforcement() {
+        let mut cfg = RunConfig::new("https://app.example.com");
+        cfg.execution_mode = ExecutionMode::Yolo;
+        cfg.accept_unfenced = true;
+        let d = operator_directives(&cfg);
+        assert!(!d.contains("AUTHORIZED SCOPE — enforced"), "yolo must not claim harness enforcement: {d}");
+        assert!(!d.contains("Scope boundaries are enforced"), "yolo must not claim scope enforcement: {d}");
+    }
+
+    #[test]
+    fn fp7_scoped_directives_carry_the_engagement_context() {
+        let cfg = RunConfig::new("https://app.example.com");
+        let d = operator_directives(&cfg);
+        assert!(d.contains("ENGAGEMENT CONTEXT"), "scoped directives must carry the preamble: {d}");
+        assert!(d.contains("Scope boundaries"), "scoped directives must describe the choke: {d}");
+    }
+
+    #[test]
+    fn fp7_proxy_line_for_is_mode_truthful() {
+        let p = "http://127.0.0.1:8899";
+        let scoped = proxy_line_for(ExecutionMode::Scoped, Some(p));
+        assert!(scoped.contains(p), "scoped proxy line must name the choke: {scoped}");
+        assert!(scoped.contains("scope choke"), "scoped proxy line must say scope choke: {scoped}");
+        assert!(!scoped.contains("Burp/ZAP"), "scoped proxy line must not claim Burp: {scoped}");
+        let yolo = proxy_line_for(ExecutionMode::Yolo, Some(p));
+        assert!(yolo.contains(p), "yolo proxy line must name the proxy: {yolo}");
+        assert!(proxy_line_for(ExecutionMode::Scoped, None).is_empty());
+        assert!(proxy_line_for(ExecutionMode::Yolo, None).is_empty());
+        assert!(proxy_line_for(ExecutionMode::Scoped, Some("  ")).is_empty());
     }
 }

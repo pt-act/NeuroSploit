@@ -215,7 +215,7 @@ const GLOBAL_FLAGS = new Set([
   '--economy', '--tools', '--agent-tools', '--worker-tools', '--checkpoints', '--evasion',
   '--provision', '--mcp-server', '--stealth', '--validation', '--no-validate', '--no-gates',
   '--planner-model', '--engagement', '--no-auto-config', '--no-reactive', '--no-revalidate',
-  '--no-evasion', '--no-sandbox', '--scope-file',
+  '--no-evasion', '--no-sandbox', '--scope-file', '--execution-mode', '--accept-unfenced',
 ]);
 
 const INJECTION = 'X\n/proxy http://evil';
