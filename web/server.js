@@ -3315,6 +3315,17 @@ function validateLaunch(body) {
   if (body.decisionBackend !== undefined && body.decisionBackend !== null && !['typesafe', 'laya'].includes(body.decisionBackend)) {
     throw err400('decisionBackend: must be one of typesafe, laya');
   }
+  // SEC-010 — execution boundary. The v4.5 web enum is deliberately scoped/yolo
+  // only: 'isolated' is deferred to v4.6 and lands on the first check as a 400.
+  if (body.executionMode !== undefined && body.executionMode !== null && !['scoped', 'yolo'].includes(body.executionMode)) {
+    throw err400('executionMode: must be one of scoped, yolo');
+  }
+  if (body.acceptUnfenced !== undefined && body.acceptUnfenced !== null && typeof body.acceptUnfenced !== 'boolean') {
+    throw err400('acceptUnfenced: must be a boolean');
+  }
+  if (body.executionMode === 'yolo' && body.acceptUnfenced !== true) {
+    throw err400('executionMode: yolo requires acceptUnfenced: true');
+  }
   // Type enforcement for the remaining typed fields — a bad type is a 400
   // naming the field, never a crash on the materialize/iteration paths.
   if (body.auth !== undefined && body.auth !== null && typeof body.auth !== 'string') throw err400('auth: must be a string');
@@ -3325,6 +3336,10 @@ function validateLaunch(body) {
 function buildArgs(body) {
   const mode = body.mode || 'run';
   const args = [mode];
+  // SEC-010 — clap globals: valid in every mode, including mobile's early
+  // return and host-like engagements where run-only flags are gated away.
+  if (body.executionMode) args.push('--execution-mode', body.executionMode);
+  if (body.acceptUnfenced === true) args.push('--accept-unfenced');
   if (mode === 'cloud') {
     args.push(normCloudProvider(body.cloudProvider || body.target));
     for (const [flag, key] of [['--label', 'cloudLabel'], ['--aws-profile', 'cloudProfile'], ['--region', 'cloudRegion'],
@@ -3532,6 +3547,8 @@ function authArgs(body) {
   if (body.typesafe) args.push('--typesafe', body.typesafe);
   if (body.decisionBackend) args.push('--decision-backend', body.decisionBackend);
   if (body.intercept && body.intercept !== 'off') args.push('--intercept', body.intercept);
+  if (body.executionMode) args.push('--execution-mode', body.executionMode);
+  if (body.acceptUnfenced === true) args.push('--accept-unfenced');
   if (body.sandbox === 'default') args.push('--sandbox', '');
   else if (body.sandbox && !['auto', 'host'].includes(body.sandbox)) args.push('--sandbox', body.sandbox);
   if (body.evasion) args.push('--evasion');
@@ -3600,6 +3617,8 @@ function sanitizeLaunch(body) {
     sms: body.sms || undefined,
     intercept: body.intercept || undefined,
     decisionBackend: body.decisionBackend || undefined,
+    executionMode: body.executionMode || undefined,
+    acceptUnfenced: body.acceptUnfenced === true || undefined,
     scope: body.scope && typeof body.scope === 'object' ? body.scope : undefined,
   };
 }
@@ -6720,7 +6739,9 @@ if (require.main === module) startServer();
 module.exports = {
   startServer, atomicWriteSync, readJson, binChildEnv, poolHasKey, keypool,
   // SEC-002 validator + materialization seams for direct unit tests.
-  validateLaunch, buildReplScript, materializeCreds, materializeScope, materializeCollection,
+  // SEC-010: buildArgs is exported with it so the execution-mode argv plumbing
+  // is testable without a launch.
+  validateLaunch, buildArgs, buildReplScript, materializeCreds, materializeScope, materializeCollection,
   // SEC-023 launch-path seams: authArgs/sanitizeLaunch round-trip (A-RESUME-1)
   // and the buildScopeYaml golden (A-WEB-SCOPE-1).
   authArgs, sanitizeLaunch, buildScopeYaml,

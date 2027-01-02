@@ -267,7 +267,7 @@ pub async fn ship(cfg: &Config, events: &[LogEvent]) -> anyhow::Result<PushRepor
     if events.is_empty() {
         return Ok(PushReport::default());
     }
-    let mut client = reqwest::Client::builder().user_agent("neurosploit-logship/4.4");
+    let mut client = reqwest::Client::builder().user_agent("neurosploit-logship/4.4").no_proxy();
     if !cfg.verify_tls {
         client = client.danger_accept_invalid_certs(true);
     }
@@ -329,7 +329,7 @@ pub struct PushReport {
 
 /// `GET /` — proves the URL, credentials and reachability before a run.
 pub async fn ping(cfg: &Config) -> anyhow::Result<String> {
-    let mut client = reqwest::Client::builder().user_agent("neurosploit-logship/4.4");
+    let mut client = reqwest::Client::builder().user_agent("neurosploit-logship/4.4").no_proxy();
     if !cfg.verify_tls {
         client = client.danger_accept_invalid_certs(true);
     }

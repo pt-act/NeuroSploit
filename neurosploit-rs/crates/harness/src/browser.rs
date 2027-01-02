@@ -93,6 +93,27 @@ pub fn xss_payloads(marker: &str) -> Vec<String> {
     ]
 }
 
+/// The argv the driver is invoked with, as a pure function (6 positional
+/// script args). An empty `proxy` becomes the empty-string arg, which is falsy
+/// in JS — the driver then launches without `--proxy-server`.
+fn browser_probe_args(
+    script: &std::path::Path,
+    url: &str,
+    marker: &str,
+    shot: &str,
+    ms: &str,
+    proxy: &str,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        script.as_os_str().to_os_string(),
+        url.into(),
+        marker.into(),
+        shot.into(),
+        ms.into(),
+        proxy.into(),
+    ]
+}
+
 /// The driver script. Written to a temp file and run with `node`.
 ///
 /// It reports a single JSON line on stdout so the Rust side never has to parse
@@ -101,12 +122,12 @@ pub fn xss_payloads(marker: &str) -> Vec<String> {
 fn driver_js() -> &'static str {
     r#"
 const { chromium } = require('playwright');
-const [,, url, marker, shotPath, waitMs] = process.argv;
+const [,, url, marker, shotPath, waitMs, proxyUrl] = process.argv;
 (async () => {
   const out = { available: true, executed: false, marker_observed: false, channel: '', console: [], screenshot: '', notes: [] };
   let browser;
   try {
-    browser = await chromium.launch({ args: ['--no-sandbox'] });
+    browser = await chromium.launch({ args: proxyUrl ? ['--no-sandbox', '--proxy-server=' + proxyUrl] : ['--no-sandbox'] });
     const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await ctx.newPage();
 
@@ -208,8 +229,11 @@ impl BrowserProbe {
         }
 
         let ms = self.timeout.as_millis().to_string();
+        let proxy = std::env::var("NEUROSPLOIT_PROXY").unwrap_or_default();
         let mut cmd = tokio::process::Command::new("node");
-        cmd.arg(&script).arg(url).arg(marker).arg(shot.unwrap_or("")).arg(&ms);
+        for a in browser_probe_args(&script, url, marker, shot.unwrap_or(""), &ms, &proxy) {
+            cmd.arg(a);
+        }
         cmd.kill_on_drop(true);
         cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
 
@@ -319,5 +343,34 @@ mod tests {
         let r = probe.confirm_execution("https://evil.test/x", "M", None).await;
         assert!(!r.available);
         assert!(r.notes[0].contains("scope guard refused"), "{:?}", r.notes);
+    }
+}
+
+#[cfg(test)]
+mod sec010_c8_tests {
+    use super::*;
+
+    #[test]
+    fn browser_probe_args_six_args_proxy_at_index_five() {
+        let script = std::path::Path::new("/tmp/ns-xss-probe.js");
+        let args = browser_probe_args(script, "https://app.test/", "MARK", "/tmp/s.png", "30000", "http://127.0.0.1:8899");
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[5], std::ffi::OsString::from("http://127.0.0.1:8899"));
+        assert_eq!(args[3], std::ffi::OsString::from("/tmp/s.png"));
+    }
+
+    #[test]
+    fn browser_probe_args_empty_proxy_is_an_empty_string_arg() {
+        // An empty string arg is falsy in JS, so the driver selects the
+        // no-proxy launch branch rather than `--proxy-server=`.
+        let args = browser_probe_args(std::path::Path::new("/tmp/x.js"), "u", "m", "", "1", "");
+        assert_eq!(args[5], std::ffi::OsString::from(""));
+    }
+
+    #[test]
+    fn driver_js_launches_through_the_proxy_only_when_present() {
+        let s = driver_js();
+        assert!(s.contains("proxyUrl ?"), "driver must gate --proxy-server on proxyUrl");
+        assert!(s.contains("--proxy-server="), "driver must pass --proxy-server when set");
     }
 }

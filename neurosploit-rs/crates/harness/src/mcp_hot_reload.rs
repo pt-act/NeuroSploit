@@ -13,6 +13,8 @@ pub struct McpReloader {
     watch_path: PathBuf,
     last_mtime: AtomicU64,
     generation: Arc<AtomicU64>,
+    /// Scope-choke proxy URL to keep pinned on the playwright MCP server.
+    proxy_url: Option<String>,
 }
 
 impl McpReloader {
@@ -23,7 +25,13 @@ impl McpReloader {
             watch_path,
             last_mtime: AtomicU64::new(mtime),
             generation: Arc::new(AtomicU64::new(0)),
+            proxy_url: None,
         }
+    }
+
+    pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn generation(&self) -> u64 {
@@ -80,7 +88,7 @@ impl McpReloader {
         } else {
             None
         };
-        crate::models::write_mcp_config(&self.config_dir, extra)?;
+        crate::models::write_mcp_config_with_proxy(&self.config_dir, extra, self.proxy_url.as_deref())?;
         let count = server_count(&self.config_dir.join(".mcp.json"));
         Ok(count)
     }
@@ -199,5 +207,25 @@ mod tests {
     fn server_count_empty() {
         let path = std::env::temp_dir().join("ns_nonexistent_12345.json");
         assert_eq!(server_count(&path), 0);
+    }
+
+    #[test]
+    fn a_reload_with_a_proxy_url_keeps_the_playwright_proxy_pin() {
+        let dir = test_dir("proxy_reload");
+        let watch = dir.join("mcp.servers.json");
+        let r = McpReloader::new(dir.clone(), watch)
+            .with_proxy_url(Some("http://127.0.0.1:8899".into()));
+        r.reload().expect("reload writes .mcp.json");
+        let txt = std::fs::read_to_string(dir.join(".mcp.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        let args = v["mcpServers"]["playwright"]["args"].as_array().expect("playwright args");
+        let strs: Vec<&str> = args.iter().filter_map(|a| a.as_str()).collect();
+        let n = strs.len();
+        assert!(
+            n >= 2 && strs[n - 2] == "--proxy-server" && strs[n - 1] == "http://127.0.0.1:8899",
+            "reloaded .mcp.json must keep --proxy-server pinned: {strs:?}"
+        );
+        assert_eq!(strs.iter().filter(|a| **a == "--proxy-server").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2057,7 +2057,7 @@ impl Neo4j {
             db: db.to_string(),
             user: user.to_string(),
             pass: pass.to_string(),
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().unwrap_or_default(),
+            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).no_proxy().build().unwrap_or_default(),
         }
     }
 
@@ -2085,7 +2085,7 @@ impl Neo4j {
             db: env("NEO4J_DATABASE").unwrap_or_else(|| "neo4j".into()),
             user: env("NEO4J_USER").or_else(|| env("NEO4J_USERNAME")).unwrap_or_else(|| "neo4j".into()),
             pass: env("NEO4J_PASSWORD").unwrap_or_default(),
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().unwrap_or_default(),
+            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).no_proxy().build().unwrap_or_default(),
         }
     }
 

@@ -604,6 +604,43 @@ impl ScopePolicy {
         self.hard_match(url).is_some()
     }
 
+    /// True iff `host` is authorized by an EXACT `Pattern::Host` entry (after
+    /// normalization). Wildcard/UrlPrefix rules never count: a wildcard scope
+    /// must not whitelist a rebinding hostname into RFC1918/metadata space —
+    /// only the operator naming the literal/exact host does.
+    pub fn explicitly_hard_host(&self, host: &str) -> bool {
+        let n = crate::netguard::normalize_host(host);
+        !n.is_empty()
+            && self.hard.iter().any(|p| matches!(p, Pattern::Host(h) if crate::netguard::normalize_host(h) == n))
+    }
+
+    /// Admission decision for a CONNECT authority (`host:port`) at the egress
+    /// choke. Tunnel admission maps to a "GET" (Probe rank) instead of
+    /// `check_request`'s CONNECT→Exploit mapping so `observe_only` does not
+    /// refuse raw tunnels whose inner methods a non-MITM choke cannot see;
+    /// `forward_http` still checks the real method+body, and the relaxation is
+    /// stated in the prompt limits.
+    pub fn check_connect(&self, host: &str, port: u16) -> Decision {
+        if port == 0 {
+            return Decision::Deny("invalid port 0".into());
+        }
+        let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if h.is_empty() {
+            return Decision::Deny("invalid connect authority".into());
+        }
+        let authority = if h.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{h}]")
+        } else {
+            h.to_ascii_lowercase()
+        };
+        let url = if port == 80 {
+            format!("http://{authority}/")
+        } else {
+            format!("http://{authority}:{port}/")
+        };
+        self.check_request(&url, "GET", "")
+    }
+
     /// The authorization decision for one interaction.
     pub fn check(&self, url: &str, action: Action) -> Decision {
         let host = host_of(url);
@@ -727,6 +764,16 @@ impl ScopePolicy {
     /// this exists so the agent does not waste a round trip discovering a
     /// boundary the guard would have refused anyway.
     pub fn prompt_block(&self) -> String {
+        self.prompt_block_for_mode(true)
+    }
+
+    /// The scope block for a given execution mode. `enforced = false` (yolo)
+    /// renders nothing: the header claims harness enforcement that a yolo run
+    /// does not provide, so it must never appear there.
+    pub fn prompt_block_for_mode(&self, enforced: bool) -> String {
+        if !enforced {
+            return String::new();
+        }
         if self.hard.is_empty() {
             return String::new();
         }

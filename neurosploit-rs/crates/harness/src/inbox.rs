@@ -171,7 +171,7 @@ impl Inbox {
     /// create the account against it. Inventing a domain gets a 422, which is
     /// how this silently failed before.
     pub async fn mail_tm() -> anyhow::Result<Inbox> {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).no_proxy().build()?;
         let domains: serde_json::Value =
             client.get("https://api.mail.tm/domains").send().await?.json().await?;
         let domain = domains
@@ -215,14 +215,14 @@ impl Inbox {
                 token: token.into(),
                 number: number.into(),
             }),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap_or_default(),
         }
     }
 
     pub fn webhook(endpoint: &str, number: &str) -> Inbox {
         Inbox {
             source: std::sync::Arc::new(Source::Webhook { endpoint: endpoint.into(), number: number.into() }),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap_or_default(),
         }
     }
 

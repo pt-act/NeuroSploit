@@ -95,7 +95,7 @@ pub async fn upload_https(
     }
     let parts = chunk(data, chunk_size);
     let total = parts.len();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap_or_default();
     for (i, part) in parts.iter().enumerate() {
         let mut req = client
             .post(endpoint)

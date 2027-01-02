@@ -1194,12 +1194,33 @@ pub fn ensure_playwright_mcp() -> Result<()> {
     Ok(())
 }
 
+/// Point the Playwright MCP server at a proxy (the scope choke): replace any
+/// existing `--proxy-server <url>` arg pair with one at `proxy_url`. Only the
+/// `playwright` server is touched; an empty `proxy_url` is a no-op.
+pub fn apply_playwright_proxy(servers: &mut serde_json::Map<String, serde_json::Value>, proxy_url: &str) {
+    let p = proxy_url.trim();
+    if p.is_empty() {
+        return;
+    }
+    if let Some(args) = servers.get_mut("playwright").and_then(|v| v.get_mut("args")).and_then(|a| a.as_array_mut()) {
+        while let Some(i) = args.iter().position(|a| a == "--proxy-server") {
+            args.remove(i);
+            if i < args.len() {
+                args.remove(i);
+            }
+        }
+        args.push(serde_json::json!("--proxy-server"));
+        args.push(serde_json::json!(p));
+    }
+}
+
 /// Write an `.mcp.json` into `dir` (Playwright by default) and return its path,
 /// so the agentic CLI can drive a real browser during execution. If
 /// `extra_servers` points at a JSON file shaped like `{ "mcpServers": {...} }`
 /// (or just `{...}` of servers), those servers are MERGED in — letting users
 /// plug additional MCP tools into the pipeline to potentiate testing.
-pub fn write_mcp_config(dir: &std::path::Path, extra_servers: Option<&std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+/// `proxy_url`, when non-empty, points Playwright at the scope choke.
+pub fn write_mcp_config_with_proxy(dir: &std::path::Path, extra_servers: Option<&std::path::Path>, proxy_url: Option<&str>) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir)?;
     let mut servers = serde_json::json!({
         "playwright": { "command": "npx", "args": ["-y", "@playwright/mcp@latest", "--headless", "--isolated"] }
@@ -1233,10 +1254,21 @@ pub fn write_mcp_config(dir: &std::path::Path, extra_servers: Option<&std::path:
             }
         }
     }
+    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        if let Some(dst) = servers.as_object_mut() {
+            apply_playwright_proxy(dst, p);
+        }
+    }
     let cfg = serde_json::json!({ "mcpServers": servers });
     let path = dir.join(".mcp.json");
-    std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap_or_default())?;
+    let pretty = serde_json::to_string_pretty(&cfg).unwrap_or_default();
+    crate::state::write_atomic(&path, pretty.as_bytes())?;
     Ok(path)
+}
+
+/// Legacy 2-arg entry point: write `.mcp.json` with no proxy injection.
+pub fn write_mcp_config(dir: &std::path::Path, extra_servers: Option<&std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+    write_mcp_config_with_proxy(dir, extra_servers, None)
 }
 
 impl Default for ChatClient {
@@ -1913,5 +1945,95 @@ mod aimlapi_tests {
         assert!(first_head.contains(&format!("authorization: bearer {key}")));
         assert!(!other_head.contains("authorization"), "key leaked across the redirect: {other_head}");
         assert!(!other_head.contains(&key));
+    }
+}
+
+#[cfg(test)]
+mod sec010_c8_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn servers_with(args: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        m.insert("playwright".to_string(), json!({ "command": "npx", "args": args }));
+        m
+    }
+
+    fn pw_args(servers: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+        servers["playwright"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn default_args_shape_gets_one_proxy_pair_appended() {
+        let mut s = servers_with(json!(["-y", "@playwright/mcp@latest", "--headless", "--isolated"]));
+        apply_playwright_proxy(&mut s, "http://127.0.0.1:8899");
+        let a = pw_args(&s);
+        assert_eq!(a, ["-y", "@playwright/mcp@latest", "--headless", "--isolated", "--proxy-server", "http://127.0.0.1:8899"]);
+    }
+
+    #[test]
+    fn an_existing_proxy_pair_is_replaced_not_stacked() {
+        let mut s = servers_with(json!(["--headless", "--proxy-server", "http://old:1", "--isolated"]));
+        apply_playwright_proxy(&mut s, "http://127.0.0.1:8899");
+        let a = pw_args(&s);
+        assert_eq!(a, ["--headless", "--isolated", "--proxy-server", "http://127.0.0.1:8899"]);
+    }
+
+    #[test]
+    fn catalog_playwright_args_are_reshaped() {
+        let spec = crate::toolbox::mcp_catalog::find("playwright").expect("catalog has playwright");
+        let mut s = servers_with(json!(spec.args));
+        apply_playwright_proxy(&mut s, "http://127.0.0.1:8899");
+        let a = pw_args(&s);
+        let n = a.len();
+        assert_eq!(a[n - 2..], ["--proxy-server", "http://127.0.0.1:8899"]);
+    }
+
+    #[test]
+    fn applying_twice_is_idempotent() {
+        let mut s = servers_with(json!(["-y", "@playwright/mcp@latest"]));
+        apply_playwright_proxy(&mut s, "http://127.0.0.1:8899");
+        apply_playwright_proxy(&mut s, "http://127.0.0.1:8899");
+        let a = pw_args(&s);
+        assert_eq!(a.iter().filter(|x| *x == "--proxy-server").count(), 1);
+        assert_eq!(a, ["-y", "@playwright/mcp@latest", "--proxy-server", "http://127.0.0.1:8899"]);
+    }
+
+    #[test]
+    fn an_empty_proxy_url_is_a_no_op() {
+        let mut s = servers_with(json!(["-y"]));
+        apply_playwright_proxy(&mut s, "   ");
+        assert_eq!(pw_args(&s), ["-y"]);
+    }
+
+    #[test]
+    fn other_servers_are_never_touched() {
+        let mut s = servers_with(json!(["-y"]));
+        s.insert("puppeteer".to_string(), json!({ "command": "npx", "args": ["--proxy-server", "http://old:1"] }));
+        apply_playwright_proxy(&mut s, "http://127.0.0.1:8899");
+        assert_eq!(s["puppeteer"]["args"], json!(["--proxy-server", "http://old:1"]));
+        assert_eq!(pw_args(&s), ["-y", "--proxy-server", "http://127.0.0.1:8899"]);
+    }
+
+    #[test]
+    fn write_mcp_config_with_proxy_pins_playwright_at_the_choke() {
+        let dir = std::env::temp_dir().join(format!("ns_mcp_proxy_cfg_{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path = write_mcp_config_with_proxy(&dir, None, Some("http://127.0.0.1:8899")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let a = v["mcpServers"]["playwright"]["args"].as_array().unwrap();
+        let strs: Vec<&str> = a.iter().map(|x| x.as_str().unwrap()).collect();
+        let n = strs.len();
+        assert_eq!(strs[n - 2..], ["--proxy-server", "http://127.0.0.1:8899"]);
+        // and without a proxy the legacy file has no proxy pair at all
+        let path2 = write_mcp_config(&dir, None).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+        let s = v2["mcpServers"]["playwright"]["args"].to_string();
+        assert!(!s.contains("--proxy-server"), "{s}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

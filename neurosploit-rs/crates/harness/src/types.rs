@@ -305,6 +305,45 @@ impl ValidationMode {
     }
 }
 
+/// Execution boundary mode for a run (SEC-010).
+///
+/// `Scoped` is the enforced default: host-side HTTP(S) target traffic and
+/// harness policy-checked probes pass through a scope-checked egress choke.
+/// `Isolated` is deferred to v4.6 and refuses to run. `Yolo` is the legacy
+/// unscoped path and requires explicit acknowledgement at every boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionMode {
+    #[default]
+    Scoped,
+    Isolated,
+    Yolo,
+}
+
+impl ExecutionMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "scoped" => Ok(Self::Scoped),
+            "isolated" => Ok(Self::Isolated),
+            "yolo" => Ok(Self::Yolo),
+            _ => Err("execution-mode: must be one of scoped, isolated, yolo".into()),
+        }
+    }
+}
+
+/// Pure CLI-boundary validator for `--execution-mode` / `--accept-unfenced`
+/// (harness has no `clap`; the app calls this before any REPL/run dispatch).
+pub fn validate_cli_execution_mode(raw: Option<&str>, accept_unfenced: bool) -> Result<(ExecutionMode, bool), String> {
+    let mode = match raw {
+        None => ExecutionMode::Scoped,
+        Some(s) => ExecutionMode::parse(s)?,
+    };
+    if mode == ExecutionMode::Yolo && !accept_unfenced {
+        return Err("execution-mode yolo requires --accept-unfenced".into());
+    }
+    Ok((mode, accept_unfenced))
+}
+
 /// Configuration for a single engagement run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunConfig {
@@ -461,6 +500,15 @@ pub struct RunConfig {
     /// the default Kali image; a value overrides the image. None = host.
     #[serde(default)]
     pub sandbox: Option<String>,
+    /// Execution boundary (SEC-010): `scoped` (default, enforced choke),
+    /// `isolated` (deferred to v4.6, refuses to run) or `yolo` (legacy
+    /// unscoped, requires `accept_unfenced`).
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    /// Explicit acknowledgement that `yolo` runs unfenced. Required for
+    /// `ExecutionMode::Yolo` at CLI/web/run-root boundaries.
+    #[serde(default)]
+    pub accept_unfenced: bool,
     /// Re-run each finding's PoC after validation and demote any that no longer
     /// reproduce. Off by default (adds requests); the web/CLI can turn it on.
     #[serde(default)]
@@ -611,6 +659,8 @@ impl RunConfig {
             sms: None,
             intercept: None,
             sandbox: None,
+            execution_mode: ExecutionMode::default(),
+            accept_unfenced: false,
             revalidate_poc: false,
             compliance: Vec::new(),
             authz_matrix: None,
@@ -628,5 +678,73 @@ impl RunConfig {
             engagement: None,
             run_id: RunId::generate_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_mode_parses_the_three_exact_spellings() {
+        assert_eq!(ExecutionMode::parse("scoped"), Ok(ExecutionMode::Scoped));
+        assert_eq!(ExecutionMode::parse("isolated"), Ok(ExecutionMode::Isolated));
+        assert_eq!(ExecutionMode::parse("yolo"), Ok(ExecutionMode::Yolo));
+        assert_eq!(ExecutionMode::parse("  yolo  "), Ok(ExecutionMode::Yolo), "trimmed input is accepted");
+        assert_eq!(ExecutionMode::parse("YOLO"), Err("execution-mode: must be one of scoped, isolated, yolo".to_string()));
+        assert_eq!(ExecutionMode::parse("bogus"), Err("execution-mode: must be one of scoped, isolated, yolo".to_string()));
+    }
+
+    #[test]
+    fn serde_round_trip_defaults_missing_fields_to_scoped() {
+        // A config JSON written before SEC-010 has neither key.
+        let mut cfg = RunConfig::new("https://app.example.com");
+        let mut v = serde_json::to_value(&cfg).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("execution_mode");
+        obj.remove("accept_unfenced");
+        let back: RunConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(back.execution_mode, ExecutionMode::Scoped);
+        assert!(!back.accept_unfenced);
+        // And explicit values round-trip kebab-case.
+        cfg.execution_mode = ExecutionMode::Yolo;
+        cfg.accept_unfenced = true;
+        let v = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(v["execution_mode"], serde_json::json!("yolo"));
+        let back: RunConfig = serde_json::from_value(v).unwrap();
+        assert_eq!((back.execution_mode, back.accept_unfenced), (ExecutionMode::Yolo, true));
+    }
+
+    #[test]
+    fn validate_cli_execution_mode_covers_all_combinations() {
+        use ExecutionMode::*;
+        // (raw, accept) -> expected
+        for (raw, accept, want) in [
+            (None, false, Ok((Scoped, false))),
+            (None, true, Ok((Scoped, true))),
+            (Some("scoped"), false, Ok((Scoped, false))),
+            (Some("scoped"), true, Ok((Scoped, true))),
+            (Some("isolated"), false, Ok((Isolated, false))),
+            (Some("isolated"), true, Ok((Isolated, true))),
+            (Some("yolo"), true, Ok((Yolo, true))),
+        ] {
+            assert_eq!(validate_cli_execution_mode(raw, accept), want, "raw={raw:?} accept={accept}");
+        }
+        assert_eq!(
+            validate_cli_execution_mode(Some("yolo"), false),
+            Err(format!("execution-mode yolo requires --{}", "accept-unfenced"))
+        );
+        assert_eq!(
+            validate_cli_execution_mode(Some("bogus"), false),
+            Err("execution-mode: must be one of scoped, isolated, yolo".to_string())
+        );
+    }
+
+    #[test]
+    fn fn9_cli_ack_error_literal_occurs_exactly_once() {
+        // Assembled so this test never self-matches the counted literal.
+        let lit = format!("execution-mode yolo requires --{}", "accept-unfenced");
+        let src = include_str!("types.rs");
+        assert_eq!(src.split(&lit).count() - 1, 1, "CLI ack literal must appear exactly once");
     }
 }
